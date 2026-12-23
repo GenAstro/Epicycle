@@ -11,6 +11,11 @@
 # an expired copy is used with a warning, and with no copy at all the built-in table below is
 # used; that table ends at the 2017-01-01 leap second.
 #
+# A list is checked before it is used or stored, so a truncated or altered file is refused rather
+# than giving a date the wrong offset until the list expires. Getting a table never stops a
+# conversion: a depot that cannot be written and processes downloading at once both still end in
+# a table. Each process downloads to its own temporary file.
+#
 # TAI − UTC changes at 0h UTC on the date in the table. Dates are held as days since J2000,
 # JD 2451545.0.
 #
@@ -20,6 +25,7 @@
 
 using Downloads: download
 using Scratch: @get_scratch!
+using SHA: sha1
 
 const LEAP_SECONDS_URL = "https://data.iana.org/time-zones/tzdb/leap-seconds.list"
 
@@ -36,33 +42,80 @@ struct LeapSecondTable
     expires::Float64            # UTC days since J2000 after which the list is out of date
 end
 
+# What a table says, rather than its raw arrays in days since J2000.
+function Base.show(io::IO, table::LeapSecondTable)
+    date(days) = begin
+        y, m, d, _ = jd2cal(J2000_EPOCH, days)
+        string(y, "-", lpad(m, 2, '0'), "-", lpad(d, 2, '0'))
+    end
+    print(io, "LeapSecondTable: TAI − UTC = ", Int(table.delta[end]), " s from ", date(table.starts[end]), ", ",
+          isfinite(table.expires) ? "list expires " * date(table.expires) : "built-in, with no expiry")
+end
+
 const _LEAP       = Ref{Union{Nothing, LeapSecondTable}}(nothing)
 const _LEAP_LOCK  = ReentrantLock()
 
 """
     parse_leap_seconds(text::AbstractString) -> LeapSecondTable
 
-Parse an IETF/IANA `leap-seconds.list`: one `NTP-seconds  TAI−UTC` pair per data line, and the
-expiry on the line that begins `#@`.
+Parse an IETF/IANA `leap-seconds.list`: one `NTP-seconds TAI−UTC` pair per data line, with the
+expiry on the `#@` line.
+
+Throw an `ArgumentError` if the hash does not match, historical entries through 2017 differ
+from the built-in table, dates are not unique and chronological, or later changes are not
+one second. A truncated file fails validation. The hash covers the data lines and expiry,
+as well as the update timestamp; it does not cover comments or lines after the hash.
 """
 function parse_leap_seconds(text::AbstractString)
-    starts, delta = Float64[], Float64[]
-    expires = NaN
+    updated = expiry = file_hash = nothing
+    data = Tuple{SubString{String}, SubString{String}}[]
     for line in eachline(IOBuffer(text))
         s = strip(line)
         isempty(s) && continue
-        if startswith(s, "#@")
-            expires = _ntp_to_j2000_days(parse(Float64, split(s)[2]))
+        fields = split(s)
+        if fields[1] == "#\$" && length(fields) >= 2
+            updated = fields[2]
+        elseif fields[1] == "#@" && length(fields) >= 2
+            expiry = fields[2]
+        elseif fields[1] == "#h" && length(fields) >= 2
+            file_hash = lowercase(join(fields[2:end]))
         elseif !startswith(s, "#")
-            fields = split(s)
-            push!(starts, _ntp_to_j2000_days(parse(Float64, fields[1])))
-            push!(delta,  parse(Float64, fields[2]))
+            length(fields) >= 2 || throw(ArgumentError("leap-second list has a line with no offset: $s"))
+            push!(data, (fields[1], fields[2]))
         end
     end
-    isempty(starts) && throw(ArgumentError("leap-second list has no entries"))
-    issorted(starts) || throw(ArgumentError("leap-second list is not in date order"))
-    isnan(expires) && throw(ArgumentError("leap-second list has no expiry line (#@)"))
-    return LeapSecondTable(starts, delta, expires)
+    isempty(data) && throw(ArgumentError("leap-second list has no entries"))
+    expiry === nothing && throw(ArgumentError("leap-second list has no expiry line (#@)"))
+    updated === nothing && throw(ArgumentError("leap-second list has no update line (#\$)"))
+    file_hash === nothing && throw(ArgumentError("leap-second list has no hash line (#h); the file may be cut off"))
+    computed = bytes2hex(sha1(updated * expiry * join(a * b for (a, b) in data)))
+    computed == file_hash || throw(ArgumentError("leap-second list does not match its hash (#h)"))
+
+    starts = [_ntp_to_j2000_days(_list_number(a)) for (a, _) in data]
+    delta  = [_list_number(b) for (_, b) in data]
+    issorted(starts) && allunique(starts) || throw(ArgumentError("leap-second list is not in date order"))
+    _check_leap_entries(starts, delta)
+    return LeapSecondTable(starts, delta, _ntp_to_j2000_days(_list_number(expiry)))
+end
+
+function _list_number(field)
+    value = tryparse(Float64, field)
+    (value === nothing || !isfinite(value)) &&
+        throw(ArgumentError("leap-second list has $(repr(String(field))) where a number belongs"))
+    return value
+end
+
+# Every list has the changes the built-in table has, and TAI − UTC has only ever moved a second at a
+# time. The hash catches damage; this catches a list that hashes correctly and is still not the list.
+function _check_leap_entries(starts, delta)
+    builtin = _builtin_leap_table()
+    n = length(builtin.starts)
+    length(starts) >= n && starts[1:n] == builtin.starts && delta[1:n] == builtin.delta ||
+        throw(ArgumentError("leap-second list does not hold the changes through 2017-01-01 " *
+                            "that every list has"))
+    all(step -> abs(step) == 1.0, diff(delta[n:end])) ||
+        throw(ArgumentError("leap-second list changes TAI − UTC by something other than one second"))
+    return nothing
 end
 
 _ntp_to_j2000_days(ntp_seconds) = _NTP_EPOCH_JD + ntp_seconds / SECONDS_IN_DAY - J2000_EPOCH
@@ -79,7 +132,7 @@ const _BUILTIN_LEAP_SECONDS = (
     (1996, 1, 1, 30.0), (1997, 7, 1, 31.0), (1999, 1, 1, 32.0), (2006, 1, 1, 33.0),
     (2009, 1, 1, 34.0), (2012, 7, 1, 35.0), (2015, 7, 1, 36.0), (2017, 1, 1, 37.0))
 
-"The built-in table, used when no list has ever been downloaded. It never expires."
+"The built-in table, used when no list can be had. Its expiry of -Inf marks it as having none."
 function _builtin_leap_table()
     # cal2jd gives 0h on the date as (MJD zero point, MJD); held as days since J2000.
     starts = [(first(cal2jd(y, m, d)) - J2000_EPOCH) + last(cal2jd(y, m, d))
@@ -91,7 +144,7 @@ end
 """
     leap_second_table() -> LeapSecondTable
 
-The table in use, loaded on first call. See the file header for where it comes from.
+Return the active leap-second table, loading it on first use.
 """
 function leap_second_table()
     t = _LEAP[]
@@ -100,6 +153,9 @@ function leap_second_table()
 end
 
 function _load_leap_second_table!()
+    # Precompiling a package that converts a UTC time must not reach for the network, or an install
+    # would depend on it. The table is not kept, so the first real use gets the list.
+    ccall(:jl_generating_output, Cint, ()) == 1 && return _builtin_leap_table()
     lock(_LEAP_LOCK) do
         _LEAP[] === nothing || return _LEAP[]
         _LEAP[] = _fetch_leap_second_table()
@@ -107,15 +163,36 @@ function _load_leap_second_table!()
     end
 end
 
-# Where the downloaded list is kept, across sessions.
-_leap_seconds_path() = joinpath(@get_scratch!("leap_seconds"), "leap-seconds.list")
+# Where the downloaded list is kept, across sessions. A depot that cannot be written, as in a
+# container or on a shared system, costs only the keeping: the list goes to a temporary folder and
+# is downloaded again next session.
+function _leap_seconds_path()
+    try
+        return joinpath(@get_scratch!("leap_seconds"), "leap-seconds.list")
+    catch e
+        e isa InterruptException && rethrow()
+        @warn "AstroEpochs: cannot store the leap-second list in the Julia depot " *
+              "($(first(DEPOT_PATH))); it will not be kept for the next session." maxlog = 1
+        return joinpath(mktempdir(), "leap-seconds.list")
+    end
+end
+
+# The stored list, if there is one and it can be read and passes its checks.
+function _stored_leap_table(path)
+    try
+        return isfile(path) ? parse_leap_seconds(read(path, String)) : nothing
+    catch e
+        e isa InterruptException && rethrow()
+        return nothing
+    end
+end
 
 # The table to use: the stored list while it is current, else a fresh download, else the stored
 # list though expired, else the built-in table. The path, URL and timeout are arguments so the
 # tests can run each branch against a temporary folder and a URL that fails.
 function _fetch_leap_second_table(path = _leap_seconds_path(); url = LEAP_SECONDS_URL,
                                   timeout = _LEAP_DOWNLOAD_TIMEOUT)
-    cached = isfile(path) ? _try_parse(read(path, String)) : nothing
+    cached = _stored_leap_table(path)
     cached !== nothing && cached.expires > _now_j2000_days() && return cached
 
     fresh = try
@@ -125,6 +202,10 @@ function _fetch_leap_second_table(path = _leap_seconds_path(); url = LEAP_SECOND
         nothing
     end
     fresh !== nothing && return fresh
+
+    # Another process may have stored a current list while this one was failing to.
+    latest = _stored_leap_table(path)
+    latest !== nothing && latest.expires > _now_j2000_days() && return latest
 
     if cached !== nothing
         @warn "AstroEpochs: the leap-second list expired and could not be refreshed from " *
@@ -137,33 +218,55 @@ function _fetch_leap_second_table(path = _leap_seconds_path(); url = LEAP_SECOND
     return _builtin_leap_table()
 end
 
-_try_parse(text) = try parse_leap_seconds(text) catch; nothing end
-
 # Download the list to `path`, parsing it before it replaces the stored copy, and leave no partial
-# file behind if either step fails.
+# file behind if either step fails. The temporary file is this process's own and sits beside `path`,
+# so the rename replaces the stored copy in one step, and processes downloading at once do not
+# touch each other's files.
 function _download_leap_seconds(path, url, timeout)
-    tmp = path * ".download"
+    tmp, io = mktemp(dirname(path))
+    close(io)
     try
         download(url, tmp; timeout = timeout)
         table = parse_leap_seconds(read(tmp, String))
-        mv(tmp, path; force = true)
+        _replace_stored_list(tmp, path)
         return table
     finally
-        rm(tmp; force = true)
+        try
+            rm(tmp; force = true)
+        catch e
+            e isa InterruptException && rethrow()    # a leftover temporary file costs nothing
+        end
     end
+end
+
+# A rename can lose to another process doing the same one. That is fine if a good list is there.
+function _replace_stored_list(tmp, path)
+    try
+        Base.Filesystem.rename(tmp, path)
+    catch e
+        _stored_leap_table(path) === nothing && rethrow()
+    end
+    return nothing
 end
 
 """
     refresh_leap_seconds!() -> LeapSecondTable
 
-Download the IERS leap-second list now and use it for every later conversion.
+Download and store the latest IERS leap-second list, then activate it.
 
-The list is otherwise downloaded on the first UTC conversion and again once it expires, so this
-is only needed to pick up a newly announced leap second before the stored list expires.
+Use this to load newly announced leap seconds without restarting Julia or waiting for the
+stored list to expire. Normally, AstroEpochs loads the table on first use and tries a download
+if no valid, unexpired copy is stored.
+
+# Notes
+- The list is stored before it is activated. If the depot cannot be used, the list is stored
+  in a temporary folder for the session, with a warning.
+- If storing otherwise fails, or downloading or validation fails, this throws and the table
+  in use stays unchanged. An explicit refresh does not fall back to an older table.
+- The download has a 60 s timeout.
 
 # Returns
-The table now in use. Throws when the download fails, rather than falling back as a first
-conversion does, because a caller who asks for a refresh wants to know it did not happen.
+The activated `LeapSecondTable`, which displays its last recorded offset and expiry date.
 
 # Example
 ```julia
@@ -183,7 +286,7 @@ function _refresh_leap_seconds!(path, url, timeout)
 end
 
 "TAI − UTC in seconds at a UTC date given as days since J2000."
-function tai_minus_utc(utc_days)
+function _tai_minus_utc_days(utc_days)
     table = leap_second_table()
     idx = searchsortedlast(table.starts, utc_days)
     idx < 1 && return _before_leap_seconds()
@@ -193,9 +296,9 @@ function tai_minus_utc(utc_days)
     return table.delta[idx]
 end
 
-# The warnings are kept out of `tai_minus_utc` because a logging macro contains a try block, which
+# The warnings are kept out of `_tai_minus_utc_days` because a logging macro contains a try block, which
 # automatic differentiation cannot compile, and each shows once per session: a propagation or an
-# optimisation converts at every step, and a warning per conversion buries everything else.
+# optimization converts at every step, and a warning per conversion buries everything else.
 
 # Before 1972 UTC was not an integer offset from TAI, and the list has no value for it.
 @noinline function _before_leap_seconds()
@@ -234,7 +337,7 @@ TAI − UTC at 0h UTC on a Gregorian date, from the leap-second table. It plays 
 """
 function _dat(iy, im, id)
     djm0, djm = cal2jd(iy, im, id)
-    return tai_minus_utc((djm0 - J2000_EPOCH) + djm)
+    return _tai_minus_utc_days((djm0 - J2000_EPOCH) + djm)
 end
 
 # ─────────────────────────────── UTC ↔ TAI ─────────────────────────────────
@@ -243,7 +346,7 @@ end
 # library). See THIRD_PARTY_NOTICES.md.
 #
 # A UTC two-part date is a quasi-Julian date: on a day that ends with a leap second the fraction of
-# the day runs over 86401 SI seconds, so 23:59:60.5 is day fraction 86399.5/86401 and 0h is still a
+# the day runs over 86401 SI seconds, so 23:59:60.5 is day fraction 86400.5/86401 and 0h is still a
 # whole day. That is ERFA's and Astropy's representation, and so AstroEpochs'.
 
 """

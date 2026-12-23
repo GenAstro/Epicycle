@@ -9,8 +9,9 @@
 # leap_seconds.jl (UTC).
 #
 # Adding a scale means: its transforms to and from one existing scale, their two entries in
-# SCALE_TRANSFORMS, its symbol in TIME_SCALES, and a MULTI_HOPS route to each scale it is not joined
-# to directly. Its tag type goes in AstroEpochs.jl with the others.
+# SCALE_TRANSFORMS, their two branches in `_hop`, which is what a conversion runs, its symbol in
+# TIME_SCALES, and a MULTI_HOPS route to each scale it is not joined to directly. Its tag type and
+# its two symbol mappings go in AstroEpochs.jl with the others.
 
 const TIME_SCALES = Set([:tt, :tai, :tdb, :utc, :tcg, :tcb])
 
@@ -50,7 +51,7 @@ const SCALE_TRANSFORMS = Dict{Tuple{Symbol, Symbol}, Function}(
 """
     get_conversion_path(from::Symbol, to::Symbol) → Vector{Symbol}
 
-Returns conversion path from `from` to `to` time scales.
+Return the sequence of scales used to convert from `from` to `to`.
 """
 function get_conversion_path(from::Symbol, to::Symbol)::Vector{Symbol}
     if from == to
@@ -72,8 +73,8 @@ end
 """
     apply_transforms(jd1, jd2, from::Symbol, to::Symbol) -> (jd1, jd2)
 
-Convert a two-part Julian date from scale `from` to scale `to`, one transform per hop of the
-route, then rebalance the parts as a Time holds them.
+Convert a two-part Julian date from `from` to `to`, applying each transformation along the
+conversion path and normalizing the result.
 """
 function apply_transforms(jd1::Real, jd2::Real, from::Symbol, to::Symbol)
     from === to && return _rebalance(jd1, jd2)
@@ -81,6 +82,9 @@ function apply_transforms(jd1::Real, jd2::Real, from::Symbol, to::Symbol)
     # type part-way would make the whole conversion type-unstable.
     T = promote_type(typeof(jd1), typeof(jd2), Float64)
     a1, a2 = T(jd1), T(jd2)
+    # A time with no finite date stays that way in every scale, so an optimizer can step through
+    # one and be told by what it computes, rather than by the leap-second lookup failing.
+    isfinite(a1 + a2) || return (T(NaN), T(NaN))
     s = from
     while s !== to
         n = _next_scale(s, to)

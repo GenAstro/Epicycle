@@ -48,6 +48,9 @@ const EXAMPLE_NAV = example_pages(
      "Orbit determination" => ["Batch least squares" => "Ex_OrbitDetermination",
                                "Extended Kalman filter" => "Ex_ExtendedKalmanFilter",
                                "Stepping the filter" => "Ex_SteppedKalmanFilter"],
+     "Ephemeris files" => ["CCSDS OEM" => "Ephemeris_OEM/Ex_EphemerisOEM",
+                           "STK ephemeris" => "Ephemeris_STK/Ex_EphemerisSTK",
+                           "JPL SPK" => "Ephemeris_SPK/Ex_EphemerisSPK"],
      "Plotting and visualization" => ["Plotting results" => "Ex_PlottingResults",
                                       "Viewing a trajectory in 3D" => "Ex_TrajectoryView"]],
     joinpath(@__DIR__, "..", "examples"),
@@ -68,12 +71,12 @@ makedocs(;
     ),
     pages=[
         "Home" => "index.md",
-        "Verification" => "verification.md",
-        "Benchmarks" => "benchmarks.md",
+        "Gallery" => "gallery.md",
         "Getting Started" => "getting_started.md",
         "Packages" => "packages.md",
-        "Gallery" => "gallery.md",
         "Examples" => EXAMPLE_NAV,
+        "Verification" => ["Accuracy" => "verification.md",
+                           "Performance" => "benchmarks.md"],
     ],
     # Each package's doctests run in its own build, with its own DocTestSetup. The
     # umbrella lists every module so it can attribute their docstrings to its pages, and

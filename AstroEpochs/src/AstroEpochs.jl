@@ -2,51 +2,40 @@
 # SPDX-License-Identifier: MIT
 
 __precompile__()
+
+# Every algorithm here is one of two kinds, and each has its own folder:
+# - scales/ changes which clock an instant is measured on: offsets.jl (TT, TAI, TCG, TDB, TCB), tdb.jl
+#   (TDB − TT), leap_seconds.jl (UTC) and graph.jl (which pairs are joined, and how a conversion is routed).
+# - formats/ changes how an instant is written: calendar.jl (Gregorian ↔ Julian date, time of day, leap
+#   seconds) and formats.jl (JD, MJD, ISOT).
+# This file holds the types, the Time struct, its construction, accessors and arithmetic.
+
 """
-Module containing time system implementations for astronomical times.
-Supports high-precision time representations using dual-float Julian Date
-storage and conversions between scales such as TT, TAI, UTC, TDB, TCB, TCG.
+Represent astronomical epochs and convert between TAI, TT, UTC, TDB, TCB, and TCG.
 
-The API is inspired by Astropy's `Time`, and so are the algorithms: the scale transforms, TDB − TT,
-the calendar and the ISOT formatting are ERFA's, the library Astropy computes time with, and a
-two-part date is normalised as Astropy's is. AstroEpochs agrees with Astropy to the last bit of
-the date across 1600-2500 (test/test_correctness_astropy_benchmark.jl), except UTC before 1972,
-below. See THIRD_PARTY_NOTICES.md for what is adapted from ERFA, Astropy and Tempo.jl.
+`Time` stores a Julian date in two parts and supports JD, MJD, and ISOT input and output.
+Scale conversions preserve the instant; format changes preserve the instant and scale.
 
-Organization. Every algorithm here is one of two kinds, and each has its own folder:
-- `scales/` changes which clock an instant is measured on: `offsets.jl` (TT, TAI, TCG, TDB, TCB),
-  `tdb.jl` (TDB − TT), `leap_seconds.jl` (UTC) and `graph.jl` (which pairs are joined, and how a
-  conversion is routed).
-- `formats/` changes how an instant is written: `calendar.jl` (Gregorian ↔ Julian date, time of
-  day, leap seconds) and `formats.jl` (JD, MJD, ISOT).
-This file holds the types, the `Time` struct, its construction, accessors and arithmetic.
+The API is inspired by Astropy's `Time`, with algorithms adapted from ERFA and Astropy.
+The test suite compares results with Astropy reference data to a tolerance of 20 ps.
+See THIRD_PARTY_NOTICES.md for attribution.
 
-Notes
-- Leap seconds come from the IERS leap-second list, downloaded on first use and refreshed when
-  it expires; see `scales/leap_seconds.jl`. UTC on a day that ends with a leap second is ERFA's
-  quasi-Julian date, whose fraction of the day runs over 86401 s, so 23:59:60.5 is representable.
-- UTC before 1972 uses TAI − UTC = 0, with a warning once per session, and steps to 10 s at
-  1972-01-01T00:00:00. Astropy (ERFA) applies the drifting pre-1972 offsets, which differ by up
-  to about 10 s; that is a known gap, not modelled here yet. UTC after the leap-second list's
-  expiry assumes no further leap seconds; more than five years after it, as ERFA does, that
-  warns once per session.
-- TDB − TT is the Fairhead & Bretagnon series (ERFA `dtdb`) at the geocentre, as Astropy uses for a
-  Time with no location. It agrees with ephemeris-based TDB to a few nanoseconds over 1600-2200.
-  `tdb_minus_tt` in `scales/tdb.jl` is the one function that supplies it, so a topocentric or
-  ephemeris-based model replaces that function and nothing else.
-- This module currently mixes symbols and instances for time scales and formats.
-  Future versions will standardize on typed tags (e.g., TT(), TDB(), JD()) to avoid ambiguity.
+UTC conversions use a cached leap-second table. Historical offsets before 1972 are not
+modeled: AstroEpochs uses TAI − UTC = 0 and warns. Results can differ from historical UTC
+by up to about 10 s. After the last listed change, the last known offset is used.
+
+TDB conversions use the geocentric correction. Use `tdb_minus_tt(t, position)` to calculate
+an observer-dependent offset separately.
 """
 module AstroEpochs
 
 using Printf
 
-using EpicycleBase
-
 export Time
 export TAI, TT, TDB, UTC, TCB, TCG
 export JD, MJD, ISOT
 export refresh_leap_seconds!
+export isot, tai_minus_utc, tdb_minus_tt
 
 import Base: +,-
 
@@ -75,7 +64,7 @@ Time(2451545.0, TT(), JD()).scale
 
 # output
 
-:tt
+TT()
 ```
 """
 struct TT   <: AbstractTimeScale end
@@ -91,7 +80,7 @@ Time(2451545.0, TDB(), JD()).scale
 
 # output
 
-:tdb
+TDB()
 ```
 """
 struct TDB  <: AbstractTimeScale end
@@ -107,7 +96,7 @@ Time(2451545.0, UTC(), JD()).scale
 
 # output
 
-:utc
+UTC()
 ```
 """
 struct UTC  <: AbstractTimeScale end
@@ -123,7 +112,7 @@ Time(2451545.0, TCB(), JD()).scale
 
 # output
 
-:tcb
+TCB()
 ```
 """
 struct TCB  <: AbstractTimeScale end
@@ -139,7 +128,7 @@ Time(2451545.0, TCG(), JD()).scale
 
 # output
 
-:tcg
+TCG()
 ```
 """
 struct TCG  <: AbstractTimeScale end
@@ -155,7 +144,7 @@ Time(2451545.0, TAI(), JD()).scale
 
 # output
 
-:tai
+TAI()
 ```
 """
 struct TAI  <: AbstractTimeScale end
@@ -163,7 +152,7 @@ struct TAI  <: AbstractTimeScale end
 """
     JD()
 
-Julian Date format.
+Julian date format. Numeric inputs are days from the Julian date origin.
 
 # Example
 ```jldoctest
@@ -171,7 +160,7 @@ Time(2451545.0, TT(), JD()).format
 
 # output
 
-:jd
+JD()
 ```
 """
 struct JD     <: AbstractTimeFormat end
@@ -179,7 +168,7 @@ struct JD     <: AbstractTimeFormat end
 """
     MJD()
 
-Modified Julian Date format.
+Modified Julian Date format, where MJD = JD − 2400000.5.
 
 # Example
 ```jldoctest
@@ -187,7 +176,7 @@ Time(51544.5, TT(), MJD()).format
 
 # output
 
-:mjd
+MJD()
 ```
 """
 struct MJD    <: AbstractTimeFormat end   
@@ -195,7 +184,8 @@ struct MJD    <: AbstractTimeFormat end
 """
     ISOT()
 
-ISO 8601 Time format.
+Calendar timestamp format: `YYYY-MM-DDTHH:MM:SS` with optional fractional seconds.
+Input requires a four-digit year and does not accept a time zone suffix. Supply the scale separately.
 
 # Example
 ```jldoctest
@@ -203,12 +193,12 @@ Time("2000-01-01T12:00:00.000", TT(), ISOT()).format
 
 # output
 
-:isot
+ISOT()
 ```
 """
 struct ISOT   <: AbstractTimeFormat end
 
-# Map tags -> existing Symbol API
+# Tag -> the symbol a Time stores
 @inline _scale_symbol(::TT)  = :tt       # COV_EXCL_LINE
 @inline _scale_symbol(::TDB) = :tdb      # COV_EXCL_LINE
 @inline _scale_symbol(::UTC) = :utc      # COV_EXCL_LINE
@@ -220,17 +210,23 @@ struct ISOT   <: AbstractTimeFormat end
 @inline _format_symbol(::MJD)    = :mjd   # COV_EXCL_LINE
 @inline _format_symbol(::ISOT)   = :isot  # COV_EXCL_LINE
 
-# Map  Symbol -> tags
-@inline _scale_tag(::Val{:tt})  = TT()
-@inline _scale_tag(::Val{:tdb}) = TDB()
-@inline _scale_tag(::Val{:utc}) = UTC()
-@inline _scale_tag(::Val{:tcb}) = TCB()
-@inline _scale_tag(::Val{:tcg}) = TCG()
-@inline _scale_tag(::Val{:tai}) = TAI()
+# The symbol a Time stores -> its tag
+function _scale_tag(s::Symbol)
+    s === :tt  && return TT()
+    s === :tdb && return TDB()
+    s === :utc && return UTC()
+    s === :tcb && return TCB()
+    s === :tcg && return TCG()
+    s === :tai && return TAI()
+    throw(ArgumentError("Time: unknown time scale :$s"))
+end
 
-@inline _format_tag(::Val{:jd})   = JD()
-@inline _format_tag(::Val{:mjd})  = MJD()
-@inline _format_tag(::Val{:isot}) = ISOT()
+function _format_tag(f::Symbol)
+    f === :jd   && return JD()
+    f === :mjd  && return MJD()
+    f === :isot && return ISOT()
+    throw(ArgumentError("Time: unknown time format :$f"))
+end
 
 """ 
     _typename_paren(x) = string(nameof(typeof(x)), "()")
@@ -244,73 +240,58 @@ _typename_paren(x) = string(nameof(typeof(x)), "()")
 struct _JDParts end
 
 """
-    Time{T<:Real}
+    Time(value, scale, format)
+    Time(part1, part2, scale, format)
+    Time(string, scale, ISOT())
+    Time(year, month, day, hour, minute, second, scale, format)
 
-High-precision astronomical epoch represented as a split Julian Date with an associated time scale and format.
+Represent an astronomical epoch in a time scale and display format.
+The date is stored as two Julian date parts.
 
-Fields
-- _jd1::Real — first component of the split Julian Date (access via `t.jd1`).
-- _jd2::Real — second component of the split Julian Date (access via `t.jd2`).
-- scale::Symbol — time scale tag, one of: :tt, :tai, :tdb, :utc, :tcg, :tcb.
-- format::Symbol — time format tag, one of: :jd, :mjd, :isot.
+The constructor interprets input in the supplied scale. The same timestamp in UTC and TT
+represents different instants. Use `t.tt` or `Time(t, TT())` to convert an existing time.
 
-# Notes:
-- Invariant: `jd1 + jd2` equals the epoch’s Julian Date. Internally, `_rebalance` keeps `jd1` a whole
-  number of days and `jd2 ∈ [-0.5, 0.5]`, as Astropy does.
-- The numeric type is kept where it can be, but a scale conversion computes in `Float64`, so a
-  `Time{Float32}` comes back as `Time{Float64}` from, for example, `t.tdb`.
-- An ISOT string is validated as ERFA validates it, except that ERFA only warns for a second of 60
-  or more on a day without a leap second (and rolls into the next day), where `Time` throws.
-- Property access performs on-demand conversions:
-  - `t.tt`, `t.tdb`, `t.utc`, … return a new Time converted to that scale.
-  - `t.jd` and `t.mjd` return numeric date values; `t.isot` returns an ISO 8601 string.
-- Constructors accept Symbols (shown) and also typed tags (e.g., `TT(), TDB(), JD(), MJD(), ISOT()`).
-- Time arithmetic uses days: `t + 1.0` advances by one day; `t2 - t1` returns a Real (days).
-- Validation is strict: scales and formats must be supported; ISO input strings must match YYYY-MM-DDTHH:MM:SS.sss.
-- Time currently mixes symbols and instances for time scales and formats.
-  Future versions will standardize on typed tags (e.g., TT(), TDB(), JD()) to avoid ambiguity.
-- To maintain precision, jd2 should remain small (~< 1.0); use jd1 for large offsets.
+# Properties
+- `t.jd1`, `t.jd2`: An integer-valued day and a fraction between −0.5 and 0.5. The fraction can
+  be negative: `Time(2451545.5, 0.0, TT(), JD())` stores 2451546 and −0.5.
+- `t.scale`, `t.format`: The tags, such as `TT()` and `JD()`.
+- `t.jd`, `t.mjd`: The date as one number, with possible loss of precision.
+- `t.isot`: A timestamp rounded to milliseconds. See [`isot`](@ref) for other precisions.
+- `t.tt`, `t.tai`, `t.utc`, `t.tdb`, `t.tcb`, `t.tcg`: The same instant in the requested scale.
 
-  # Examples
-```julia
-using AstroEpochs
+# Notes
+- Numeric input is JD for `JD()` and MJD for `MJD()`. Integer input is promoted to floating point.
+  Two-part input represents the sum without first rounding it to a single number.
+- String input requires `YYYY-MM-DDTHH:MM:SS`, with optional fractional seconds and a four-digit
+  year. A time of day is required; time zone suffixes are not accepted.
+- Seconds must be below 60, except that `60 ≤ second < 61` is valid in the last minute of a UTC
+  day with a positive leap second.
+- Scale conversions promote calculations to at least `Float64`. `BigFloat` and automatic
+  differentiation types are preserved.
+- Nonfinite dates pass through arithmetic and conversion, but calendar timestamp formatting throws.
 
-# Construct from JD whole (TT scale)
-t1 = Time(2451545.25, TT(), JD())
+# Examples
+```jldoctest
+t = Time(2451545.0, 0.25, TT(), JD())
 
-# Construct from JD parts (TT scale)
-t1 = Time(2451545.0, 0.25, TT(), JD())
+println(t.isot)
+println(t.mjd)
+println(t.scale)
 
-# Convert scale and format
-t2 = t1.tdb
-println(typeof(t2))
-println(t2.mjd)      # numeric MJD
-println(t2.isot)     # ISO 8601 string
+# output
 
-# Construct from MJD value (TDB scale)
-t3 = Time(58000.0, TDB(), MJD())
-println(t3.jd)       # numeric JD
-
-# Construct from ISO string (UTC scale)
-t4 = Time("2017-01-01T00:00:00.000", UTC(), ISOT())
-println(t4.jd)       # numeric JD
-
-# Arithmetic (days)
-t5 = t3 + 2.0
-println(t5.jd - t3.jd)
-
-# Difference (days), same scale/format required
-dt = t5 - t3
-println(dt)
+2000-01-01T18:00:00.000
+51544.75
+TT()
 ```
 """
 struct Time{T<:Real}
     _jd1::T
     _jd2::T
-    scale::Symbol
-    format::Symbol
+    _scale::Symbol
+    _format::Symbol
 
-    # Julian-date parts, whatever the format; `format` only sets how the time displays.
+    # Julian-date parts, whatever the format; the format only sets how the time displays.
     # Reached through `_time_jd`, never directly by a caller.
     function Time{T}(::_JDParts, jd1::T, jd2::T, scale::Symbol, format::Symbol) where {T<:Real}
         jd1, jd2 = _rebalance(jd1, jd2)
@@ -333,16 +314,18 @@ function _time_jd(jd1::Real, jd2::Real, scale::Symbol, format::Symbol)
     return Time{T}(_JDParts(), T(jd1), T(jd2), scale, format)
 end
 
-"""
-    Time(val1::Real, val2::Real, scale::Symbol, format::Symbol)
+# The stored scale and format, for this package's own code. `t.scale` and `t.format` return tags.
+@inline _scale_of(t::Time)  = getfield(t, :_scale)
+@inline _format_of(t::Time) = getfield(t, :_format)
 
-A time from two parts of a date in `format`, summed: Julian-date parts for `:jd`, Modified
-Julian Date parts for `:mjd`, as in AstroPy. Splitting a date into a whole and a fractional part
-keeps full precision. An ISOT time is a string; two numbers with `:isot` raise an `ArgumentError`.
-The numeric type is `promote_type(typeof(val1), typeof(val2))`.
-"""
-function Time(val1::Real, val2::Real, scale::Symbol, format::Symbol)
-    _validate_format(format)
+# A date cannot be held in integers, since its fraction of a day is what it carries.
+_real_parts(val1::Real, val2::Real) = promote(val1, val2)
+_real_parts(val1::Integer, val2::Integer) = (float(val1), float(val2))
+
+# Two parts of a date in `format`, summed: Julian-date parts for `:jd`, Modified Julian Date parts
+# for `:mjd`, as in AstroPy.
+function _time_parts(val1::Real, val2::Real, scale::Symbol, format::Symbol)
+    val1, val2 = _real_parts(val1, val2)
     format === :isot && throw(ArgumentError(
         "Time: an ISOT time is a string, such as Time(\"2024-01-01T00:00:00\", UTC(), ISOT()); " *
         "two numbers are the parts of a Julian date or a Modified Julian Date."))
@@ -356,52 +339,34 @@ function Time(val1::Real, val2::Real, scale::Symbol, format::Symbol)
     return _time_jd(val1, val2, scale, format)
 end
 
-"""
-    Time(jd1, jd2, scale, format)
-
-Construct time given single-value Julian Date with validation.
-"""
-function Time(jd1, jd2, scale, format)
+# Anything the methods below do not take: name what was wrong, and show the form that works.
+function _invalid_time_input(pieces...)
     msg = IOBuffer()
-    bad = false
-    if !(jd1 isa Real); print(msg, "jd1 must be Real; got ", typeof(jd1), ". "); 
-        bad = true end
-    if !(jd2 isa Real); print(msg, "jd2 must be Real; got ", typeof(jd2), ". "); 
-        bad = true end
-    if !(scale isa Symbol); print(msg, "scale must be Symbol; got ", typeof(scale), ". "); 
-        bad = true end
-    if !(format isa Symbol); print(msg, "format must be Symbol; got ", 
-        typeof(format), ". "); bad = true end
-    if !bad
-        # This should be an unreachable error, throw internal error if encountered
-        error("Internal error: invalid time input types.") # COV_EXCL_LINE
+    for (name, value, want, wanted) in pieces
+        value isa want || print(msg, name, " must be ", wanted, "; got ", typeof(value), ". ")
     end
-    throw(ArgumentError("Time: invalid time input types. " * String(take!(msg))))
+    throw(ArgumentError("Time: invalid time input types. " * String(take!(msg)) *
+                        "For example: Time(2451545.0, TT(), JD())."))
 end
 
-"""
-    Time(value::Real, scale::Symbol, format::Symbol)
+Time(val1, val2, scale, format) = _invalid_time_input(
+    ("the first part", val1, Real, "Real"), ("the second part", val2, Real, "Real"),
+    ("scale", scale, AbstractTimeScale, "a time scale tag such as TT()"),
+    ("format", format, AbstractTimeFormat, "a time format tag such as JD()"))
 
-Construct time given single-value Julian Date.
-"""
-function Time(value::Real, scale::Symbol, format::Symbol)
-    _validate_scale(scale)
-    _validate_format(format)
+Time(value, scale, format) = _invalid_time_input(
+    ("value", value, Union{Real, AbstractString}, "Real, or a string for ISOT()"),
+    ("scale", scale, AbstractTimeScale, "a time scale tag such as TT()"),
+    ("format", format, AbstractTimeFormat, "a time format tag such as JD()"))
+
+function _time_value(value::Real, scale::Symbol, format::Symbol)
     _validate_inputcoupling(value,format)
     return _from_format(value, scale, format)
 end
 
-"""
-    Time(isostr::String, scale::Symbol, format::Symbol) → Time
-
-Construct time given time in ISOT format.
-""" 
-function Time(isostr::String, scale::Symbol, format::Symbol)
-
-    _validate_scale(scale)
-    _validate_format(format)
+function _time_value(isostr::AbstractString, scale::Symbol, format::Symbol)
     _validate_inputcoupling(isostr,format)
-    
+
     y, m, d, h, mi, s = _isot_to_date(isostr)
     jd1, jd2 = dtf2d(scale, y, m, d, h, mi, s)          # ERFA, as Astropy parses it
 
@@ -410,97 +375,257 @@ function Time(isostr::String, scale::Symbol, format::Symbol)
 end
 
 """
-    Time(val1::Real, val2::Real, s::AbstractTimeScale, f::AbstractTimeFormat) -> Time
+    Time(part1, part2, s, f) -> Time
 
-Construct a time from two parts of a date in the format `f`, with typed scale and format tags:
-Julian-date parts for `JD()`, Modified Julian Date parts for `MJD()`.
+Create a time from two parts of a JD or MJD, interpreted in scale `s`.
+See [`Time`](@ref AstroEpochs.Time).
 """
 Time(jd1::Real, jd2::Real, s::AbstractTimeScale, f::AbstractTimeFormat) =
-    Time(jd1, jd2, _scale_symbol(s), _format_symbol(f))
+    _time_parts(jd1, jd2, _scale_symbol(s), _format_symbol(f))
 
 
 """
-    Time(value::Real, s::AbstractTimeScale, f::AbstractTimeFormat) -> Time
+    Time(value, s, f) -> Time
 
-Construct time given single-value JD and typed scale/format tags.
+Create a time from a Julian date (`JD()`) or Modified Julian Date (`MJD()`) in scale `s`.
+See [`Time`](@ref AstroEpochs.Time).
 """
 Time(value::Real, s::AbstractTimeScale, f::AbstractTimeFormat) =
-    Time(value, _scale_symbol(s), _format_symbol(f))
+    _time_value(value, _scale_symbol(s), _format_symbol(f))
 
-""" 
-    _typename_paren(x) = string(nameof(typeof(x)), "()")
+# The tag as it prints, for messages. A symbol that names no scale or format prints as itself.
+@inline _scale_tag_str(s::Symbol) =
+    s in TIME_SCALES ? _typename_paren(_scale_tag(s)) : ":" * String(s)
 
-Helper function to print type name with parentheses in show(). 
+@inline _format_tag_str(f::Symbol) =
+    f in TIME_FORMATS ? _typename_paren(_format_tag(f)) : ":" * String(f)
+
 """
-@inline function _scale_tag_str(s::Symbol)
-    try
-        return _typename_paren(_scale_tag(Val(s)))
-    catch
-        return ":" * String(s)
-    end
+    Time(string, s, ISOT()) -> Time
+
+Parse a timestamp in scale `s`. The required form is `YYYY-MM-DDTHH:MM:SS`, with optional
+fractional seconds, a four-digit year, and no time zone suffix. See [`Time`](@ref AstroEpochs.Time).
+"""
+Time(isostr::AbstractString, s::AbstractTimeScale, f::AbstractTimeFormat) =
+    _time_value(isostr, _scale_symbol(s), _format_symbol(f))
+
+"""
+    Time(year, month, day, hour, minute, second, s::AbstractTimeScale, f::AbstractTimeFormat) -> Time
+
+Create a time from calendar fields in scale `s`, displayed in format `f`.
+
+# Arguments
+- `year`, `month`, `day`, `hour`, `minute`: Integers.
+- `second`: A real number that may include fractional seconds. `60 ≤ second < 61` is valid only
+  in the last minute of a UTC day with a positive leap second.
+- `s`: The scale of the input fields, such as `UTC()`.
+- `f`: The display format, such as `ISOT()`.
+
+# Returns
+A `Time` at the specified calendar date.
+
+# Examples
+```julia
+t = Time(2016, 12, 31, 23, 59, 60.5, UTC(), ISOT())
+t.isot     # "2016-12-31T23:59:60.500"
+```
+"""
+function Time(year::Integer, month::Integer, day::Integer, hour::Integer, minute::Integer,
+              second::Real, s::AbstractTimeScale, f::AbstractTimeFormat)
+    scale = _scale_symbol(s)
+    _check_calendar_fields("$year-$month-$day", year, month, day, hour, minute)
+    jd1, jd2 = _rebalance(dtf2d(scale, year, month, day, hour, minute, second)...)
+    return _time_jd(jd1, jd2, scale, _format_symbol(f))
 end
 
-""" 
-    _typename_paren(x) = string(nameof(typeof(x)), "()")
-
-Helper function to print type name with parentheses in show(). 
 """
-@inline function _format_tag_str(f::Symbol)
-    try
-        return _typename_paren(_format_tag(Val(f)))
-    catch
-        return ":" * String(f)
-    end
+    Time(t::Time, s::AbstractTimeScale) -> Time
+
+Convert `t` to scale `s`, preserving the instant and display format.
+Use this form when the scale is held in a variable; a property such as `t.tdb` names a fixed scale.
+
+# Arguments
+- `t`: The time to convert.
+- `s`: The destination scale, such as `TDB()`.
+
+# Returns
+A `Time` in scale `s`.
+
+# Examples
+```jldoctest
+a = Time(2451545.0, TT(), JD())
+b = Time(2451545.5, TDB(), JD())
+
+println(Time(b, a.scale).scale)
+
+# output
+
+TT()
+```
+"""
+Time(t::Time, s::AbstractTimeScale) = getproperty(t, _scale_symbol(s))
+
+"""
+    Time(t::Time, f::AbstractTimeFormat) -> Time
+
+Return `t` with display format `f`, preserving its scale and stored date parts.
+Reconstructing a time from `t.mjd` or `t.isot` can lose precision.
+
+# Arguments
+- `t`: The time to reformat.
+- `f`: The display format, such as `ISOT()`.
+
+# Returns
+A `Time` at the same instant in the same scale.
+
+# Examples
+```jldoctest
+t = Time(2451545.25, TT(), JD())
+
+println(Time(t, ISOT()).format)
+
+# output
+
+ISOT()
+```
+"""
+Time(t::Time, f::AbstractTimeFormat) = _time_jd(t.jd1, t.jd2, _scale_of(t), _format_symbol(f))
+
+"""
+    Time{T}(t::Time) -> Time{T}
+
+Convert the stored date parts to numeric type `T`, preserving the scale and display format.
+`convert(Time{T}, t)` is equivalent.
+
+# Returns
+A `Time{T}`.
+
+# Examples
+```jldoctest
+t = Time(2451545.0, 0.25, TT(), JD())
+
+println(typeof(Time{BigFloat}(t)))
+
+# output
+
+Time{BigFloat}
+```
+"""
+Time{T}(t::Time) where {T<:Real} = _time_jd(T(t.jd1), T(t.jd2), _scale_of(t), _format_of(t))
+
+Base.convert(::Type{Time{T}}, t::Time) where {T<:Real} = Time{T}(t)
+Base.convert(::Type{Time{T}}, t::Time{T}) where {T<:Real} = t
+
+"""
+    tai_minus_utc(t::Time) -> Float64
+
+Return TAI − UTC at `t`, in seconds, using the leap-second table. `t` may use any scale.
+
+# Notes
+- The offset changes at the UTC midnight following a leap second.
+- After the last listed change, the last known offset is used.
+- Before 1972, historical offsets are not modeled; this returns 0 and warns.
+- A nonfinite date returns NaN.
+
+# Examples
+```julia
+tai_minus_utc(Time("2024-01-01T00:00:00", UTC(), ISOT()))     # 37.0
+```
+"""
+function tai_minus_utc(t::Time)
+    u = t.utc
+    # The UTC midnight that starts the day, from the two parts: the table changes only at midnight,
+    # and one number at the size of a Julian date would round the last moments of a day into the next.
+    midnight = (u.jd1 - J2000_EPOCH) + floor(u.jd2 + 0.5) - 0.5
+    isfinite(midnight) || return NaN
+    return _tai_minus_utc_days(midnight)
 end
 
 """
-    Time(isostr::String, s::AbstractTimeScale, f::AbstractTimeFormat) -> Time
+    tdb_minus_tt(t::Time) -> seconds
+    tdb_minus_tt(t::Time, position) -> seconds
 
-Construct time given ISOT string and typed scale/format tags.
+Return TDB − TT at `t`, in seconds, using ERFA's `dtdb` model.
+Without `position`, calculate the correction at Earth's center. With `position`, include
+the correction for an observer at the supplied Earth-fixed coordinates.
+
+# Arguments
+- `t`: The time, in any scale.
+- `position`: Three coordinates in km from Earth's center, in Earth-fixed axes.
+
+# Notes
+- This returns an offset; it does not modify `t` or the geocentric conversion `t.tdb`.
+- The observer correction uses UTC as an approximation to UT1. For an observer on Earth,
+  the error is at most about 0.13 ns: the daily term has an amplitude of about 2.1 µs,
+  and UT1 − UTC is at most 0.9 s in magnitude.
+
+# Returns
+TDB − TT in seconds. Calculations promote to at least `Float64`.
+
+# Examples
+```julia
+t = Time("2024-01-01T00:00:00", TT(), ISOT())
+tdb_minus_tt(t)
+tdb_minus_tt(t, [-2353.6, -4641.3, 3677.1])
+```
 """
-Time(isostr::String, s::AbstractTimeScale, f::AbstractTimeFormat) =
-    Time(isostr, _scale_symbol(s), _format_symbol(f))
+function tdb_minus_tt(t::Time)
+    tt = t.tt
+    return _tdb_minus_tt_parts(tt.jd1, tt.jd2)
+end
+
+function tdb_minus_tt(t::Time, position::AbstractVector)
+    length(position) == 3 || throw(ArgumentError(
+        "tdb_minus_tt: position is three numbers in km, in Earth-fixed axes; got $(length(position))."))
+    tt, ut = t.tt, t.utc
+    day = (ut.jd1 - 0.5) + ut.jd2
+    fraction_of_day = day - floor(day)      # `mod` of a dual number has no derivative at a whole day
+    return dtdb(tt.jd1, tt.jd2, fraction_of_day, atan(position[2], position[1]),
+                hypot(position[1], position[2]), position[3])
+end
+
+_fixed_jd(jd::Union{Float16, Float32, Float64}) = @sprintf("%.9f", jd)
+_fixed_jd(jd) = string(jd)
+
+# Printing a time never fails, even one with no calendar date: an optimizer can step to a NaN time
+# and the message about what went wrong still has to print.
+function _isot_for_display(t::Time)
+    try
+        return t.isot
+    catch e
+        e isa InterruptException && rethrow()
+        return string("no calendar date (Julian date ", t.jd, ")")
+    end
+end
 
 """
     Base.show(io::IO, ::MIME"text/plain", t::Time)
 
-Pretty, stable text/plain rendering for Time.
+Display the value, scale, and format at the REPL.
 """
 function Base.show(io::IO, ::MIME"text/plain", t::Time)
-    value = if t.format == :jd
-        t.jd
-    elseif t.format == :mjd
-        t.mjd
-    elseif t.format == :isot
-        t.isot
-    else
-        "Unknown format: $(t.format)"
-    end
-
-    scale_str = try
-        _typename_paren(_scale_tag(Val(t.scale)))
-    catch
-        string(t.scale)
-    end
-    format_str = try
-        _typename_paren(_format_tag(Val(t.format)))
-    catch
-        string(t.format)
-    end
+    format = _format_of(t)
+    value = format === :jd ? _fixed_jd(t.jd) : format === :mjd ? t.mjd : _isot_for_display(t)
 
     println(io, "AstroEpochs.Time")
     println(io, "  value  = ", value)
-    println(io, "  scale  = ", scale_str)
-    println(io, "  format = ", format_str)
+    println(io, "  scale  = ", _scale_tag_str(_scale_of(t)))
+    println(io, "  format = ", _format_tag_str(format))
 end
 
 """
     Base.show(io::IO, t::Time)
 
-Delegate to the text/plain renderer so print/println/sprint(show, t) use the same output.
+Display a compact, single-line representation in collections and strings.
 """
 function Base.show(io::IO, t::Time)
-    show(io, MIME"text/plain"(), t)
+    format, scale = _format_of(t), _scale_tag_str(_scale_of(t))
+    if format === :isot && isfinite(t.jd1 + t.jd2)
+        text = _isot_for_display(t)
+        startswith(text, "no calendar") || return print(io, "Time(\"", text, "\", ", scale, ", ISOT())")
+    end
+    format === :mjd && return print(io, "Time(", t.mjd, ", ", scale, ", MJD())")
+    return print(io, "Time(", t.jd1, ", ", t.jd2, ", ", scale, ", JD())")
 end
 
 """
@@ -549,29 +674,17 @@ end
 """
     Base.getproperty(t::Time, name::Symbol)
 
-Provide field access and on-demand conversions for Time via property syntax.
+Access date parts, retrieve formatted values, or convert to another time scale.
 
-Arguments
-- t::Time — the epoch object.
-- name::Symbol — one of:
-  - Raw fields: :jd1, :jd2, :scale, :format
-  - Format accessors: :jd (Real), :mjd (Real), :isot (String)
-  - Scale conversions: any of `:tt, :tai, :tdb, :utc, :tcg, :tcb` to return a new Time in that scale.
+- `t.jd1`, `t.jd2`: The stored Julian date parts.
+- `t.scale`, `t.format`: The scale and format tags.
+- `t.jd`, `t.mjd`: The date as one number, with possible loss of precision.
+- `t.isot`: A timestamp rounded to milliseconds in the current scale.
+- `t.tt`, `t.tai`, `t.utc`, `t.tdb`, `t.tcb`, `t.tcg`: A `Time` in the requested scale,
+  preserving the display format.
 
-Returns
-- Real for :jd, :mjd, :jd1, :jd2
-- Symbol for :scale, :format
-- String for :isot
-- Time for scale symbols (converted, preserving current `format`)
-
-Notes
-- Scale conversions are performed through apply_transforms following 
-  the configured conversion graph.
-- When converting scales, `jd1/jd2` are rebalanced to keep invariants.
-- Unknown properties throw an error.
-- Scale conversions preserve format and return a new Time object;
-  the original is unchanged.
-- Format computations return a time value (as opposed to a new Time struct).
+Scale conversion leaves the original time unchanged. Unknown properties throw an error.
+Use [`isot`](@ref) to control timestamp precision.
 
 # Examples
 ```julia
@@ -579,15 +692,17 @@ using AstroEpochs
 
 t = Time("2024-02-29T12:34:56.123", TAI(), ISOT())
 
-# Raw fields
-t.jd1; t.jd2; t.scale; t.format
+# The date's parts, and the scale and format
+t.jd1; t.jd2
+t.scale == TAI()      # true
+t.format == ISOT()    # true
 
 # Format accessors
 t.jd        # numeric JD
 t.mjd       # numeric MJD
 t.isot      # ISO 8601 string
 
-# Scale conversion (preserves current format :isot)
+# Scale conversion (preserves the current format, ISOT)
 tt_time = t.tt
 tai_time = tt_time.tai
 ```
@@ -599,27 +714,29 @@ function Base.getproperty(t::Time, name::Symbol)
         return getfield(t, :_jd1)
     elseif name === :jd2
         return getfield(t, :_jd2)
-    elseif name === :scale || name === :format
-        return getfield(t, name)
+    elseif name === :scale
+        return _scale_tag(_scale_of(t))
+    elseif name === :format
+        return _format_tag(_format_of(t))
     end
 
     # Time format conversion
     if name === :isot
         return _to_isot(t)
     elseif name === :jd
-        return t.jd1 + t.jd2
-    elseif name === :mjd 
+        return getfield(t, :_jd1) + getfield(t, :_jd2)
+    elseif name === :mjd
         return _to_mjd(t)
     end
 
     # Time scale conversion 
     if name in TIME_SCALES
-        newjd1, newjd2 = apply_transforms(t.jd1, t.jd2, t.scale, name)
-        return _time_jd(newjd1, newjd2, name, t.format)
+        newjd1, newjd2 = apply_transforms(t.jd1, t.jd2, _scale_of(t), name)
+        return _time_jd(newjd1, newjd2, name, _format_of(t))
     end
 
     # Fall back to normal field access
-    error("Unknown property `$name` for Time object.")
+    error("Unknown property `$name` for Time. Available: " * join(propertynames(t), ", ") * ".")
 
 end
 
@@ -642,11 +759,12 @@ end
 """
     _rebalance(jd1, jd2) -> (day, fraction)
 
-The two-part date `jd1 + jd2` as a whole number of days and a fraction in [-0.5, 0.5], the sum
-formed exactly. This is Astropy's `astropy.time.utils.day_frac` (BSD 3-Clause, Copyright (c)
-2011-2026 Astropy Developers; see THIRD_PARTY_NOTICES.md), the normalisation every Astropy Time
-holds its date in, so a Time here splits its date as Astropy's does. Halves round to even, as
-NumPy's `round` does and Julia's does by default.
+Normalize `jd1 + jd2` to an integer-valued day and a fraction in [-0.5, 0.5]. Compensated
+summation retains the rounding residual before the final fraction is stored. The fraction
+can be negative. Halves round to even, as in NumPy and Julia's default rounding.
+
+Adapted from Astropy's `astropy.time.utils.day_frac` (BSD 3-Clause, Copyright (c) 2011-2026
+Astropy Developers; see THIRD_PARTY_NOTICES.md).
 """
 function _rebalance(jd1::T, jd2::T) where {T<:Real}
     sum12, err12 = _two_sum(jd1, jd2)
@@ -664,48 +782,82 @@ end
 """
     _rebalance(a::Real, b::Real)
 
-Promote to a common type and normalise, as the typed method.
+Promote both parts to a common type and normalize the date.
 """
 @inline _rebalance(a::Real, b::Real) = _rebalance(promote(a, b)...)
 
-"""
-    function -(t2::Time, t1::Time)
+# Comparing two times means measuring them on one clock, so times on different clocks are refused
+# with the conversion that makes them comparable.
+function _require_one_scale(a::Time, b::Time, action::AbstractString, form::AbstractString)
+    _scale_of(a) === _scale_of(b) || throw(ArgumentError(
+        "Time: cannot $action times in different scales ($(_scale_tag_str(_scale_of(a))) and " *
+        "$(_scale_tag_str(_scale_of(b)))); convert one first, for example `$form.$(_scale_of(a))`."))
+    return nothing
+end
 
-  Subtract two `Time` objects, returning the difference in days.
+"""
+    -(t2::Time, t1::Time) -> days
+
+Return the difference between two times in days of their shared scale. Display formats may differ.
+Different scales raise an `ArgumentError`; convert one operand first.
+
+UTC date differences do not always give elapsed time. For elapsed time, use `t2.tai - t1.tai`.
+
+# Examples
+```jldoctest
+a = Time(2451545.0, TT(), JD())
+
+println((a + 0.25) - a)
+
+# output
+
+0.25
+```
 """
 function -(t2::Time, t1::Time)::Real
-    t1.scale === t2.scale || throw(ArgumentError(
-        "Time: cannot subtract times in different scales ($(_scale_tag_str(t2.scale)) and " *
-        "$(_scale_tag_str(t1.scale))); convert one first, for example `t2 - t1.$(t2.scale)`."))
+    _require_one_scale(t2, t1, "subtract", "t2 - t1")
     return (t2.jd1 - t1.jd1) + (t2.jd2 - t1.jd2)
 end
 
 """
     -(t::Time, dt::Real) -> Time
 
-Subtract `dt` days from `t`, returning a new time. The numeric type is promoted as for `+`, so
-`dt` may carry derivatives.
+Shift `t` backward by `dt` days, preserving its scale and display format.
+See [`+`](@ref +(::Time, ::Real)).
 """
 Base.:-(t::Time, dt::Real) = t + (-dt)
+Base.:-(t::Time, dt::Unsigned) = t + (-float(dt))     # negating an unsigned number wraps
 
 """
-    function +(t::Time, dt::Real)
+    +(t::Time, dt::Real) -> Time
 
-Add a scalar (in days) to a Time object, returning a new Time struct.
+Shift `t` by `dt` days in its current scale, preserving its display format.
+Both `t + dt` and `dt + t` are supported. Numeric types are promoted, including automatic
+differentiation types.
+
+UTC arithmetic operates on fractional days. On a day with a positive leap second, the fraction
+spans 86,401 seconds, so the result can differ from clock time by up to a second.
+To advance by elapsed time, use `(t.tai + dt).utc`, where `dt` is in days.
+
+# Examples
+```jldoctest
+t = Time(2451545.0, TT(), JD())
+
+println((t + 0.25).isot)
+
+# output
+
+2000-01-01T18:00:00.000
+```
 """
 function +(t::Time, dt::Real)
     # Keep AD types by pairing dt with zero(dt)
     δ1, δ2 = _rebalance(dt, zero(dt))
     jd1 = t.jd1 + δ1
     jd2 = t.jd2 + δ2
-    return _time_jd(jd1, jd2, t.scale, t.format)
+    return _time_jd(jd1, jd2, _scale_of(t), _format_of(t))
 end
 
-"""
-    function +(t::Time, dt::Real)
-
-Add a scalar (in days) to a Time object, commutative version.
-"""
 function +(dt::Real, t::Time)
     return t + dt
 end
@@ -713,15 +865,66 @@ end
 """
     ==(a::Time, b::Time)
 
-Equality operator for Time: the same scale and format, and the same instant. Both dates are held
-normalised (see `_rebalance`), so the same instant has the same two parts and they are compared
-directly; summing them first would round away differences below about 40 µs.
+Return `true` when both times have the same scale and equal stored date parts.
+The display format and numeric type do not affect equality. Equal times have equal hashes.
+
+Inputs rounded separately can produce different stored dates for the same intended instant.
+For example, `Time(2460000.123, TT(), JD())` and `Time(59999.623, TT(), MJD())` differ by about
+12 µs. Use [`isapprox`](@ref isapprox(::Time, ::Time)) with a tolerance appropriate to the input
+precision. Times in different scales compare unequal; convert one first.
 """
 function Base.:(==)(a::Time, b::Time)
-    a.scale === b.scale || return false
-    a.format === b.format || return false
+    _scale_of(a) === _scale_of(b) || return false
     return getfield(a, :_jd1) == getfield(b, :_jd1) && getfield(a, :_jd2) == getfield(b, :_jd2)
 end
+
+# Equal times hash alike, across numeric types. Adding zero turns -0.0, which equals 0.0 but hashes
+# differently, into 0.0.
+Base.hash(t::Time, h::UInt) =
+    hash(t.jd1 + zero(t.jd1), hash(t.jd2 + zero(t.jd2), hash(_scale_of(t), hash(:Time, h))))
+
+# Order. `<`, `sort`, `min` and `max` come from `isless`.
+function Base.isless(a::Time, b::Time)
+    _require_one_scale(a, b, "compare", "a < b")
+    return (a.jd1 - b.jd1) + (a.jd2 - b.jd2) < 0
+end
+
+"""
+    isapprox(a::Time, b::Time; atol = 1e-9) -> Bool
+
+Return `true` when two times in the same scale differ by no more than `atol` seconds.
+The default tolerance is 1 ns. Display formats do not affect the result.
+
+Times in different scales raise an `ArgumentError`; convert one operand first.
+Choose an explicit tolerance when the input precision is coarser than 1 ns.
+
+# Examples
+```jldoctest
+a = Time(2460000.123, TT(), JD())
+b = Time(59999.623, TT(), MJD())
+
+println(a == b)
+println(isapprox(a, b; atol = 1e-3))
+
+# output
+
+false
+true
+```
+"""
+function Base.isapprox(a::Time, b::Time; atol::Real = 1e-9)
+    _require_one_scale(a, b, "compare", "isapprox(a, b")
+    return abs(a - b) * 86400.0 <= atol
+end
+
+# A time is one thing in a broadcast, so `t .+ offsets` gives one time per offset.
+Base.broadcastable(t::Time) = Ref(t)
+
+# What `t.` offers: the properties that work, not the fields that hold them.
+Base.propertynames(::Time, private::Bool = false) =
+    private ? (:jd1, :jd2, :scale, :format, :jd, :mjd, :isot, :tt, :tai, :tdb, :utc, :tcg, :tcb,
+               :_jd1, :_jd2, :_scale, :_format) :
+              (:jd1, :jd2, :scale, :format, :jd, :mjd, :isot, :tt, :tai, :tdb, :utc, :tcg, :tcb)
 
 # Format transforms, which read and write a Time, so they come after it.
 include("formats/formats.jl")

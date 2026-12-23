@@ -15,29 +15,61 @@ const TIME_FORMATS = Set([:jd, :mjd, :isot])
 """
     _to_mjd(t::Time)
 
-Return time value in Modified Julian Date (MJD) format.
+Return the date as a single Modified Julian Date value.
 """
 @inline function _to_mjd(t::Time)
     return (t.jd1 - MJD_EPOCH) + t.jd2
 end
 
 """
-    _to_isot(t::Time)
+    isot(t::Time; digits = 3) -> String
 
-Return the time as an ISO 8601 string rounded to the millisecond, by ERFA's `d2dtf` as Astropy
-formats it: the rounding carries into the minute, hour and date, and in UTC a time inside a leap
-second reads 23:59:60.
+Format `t` as a calendar timestamp in its current scale, with `digits` decimal places in the
+seconds field. `t.isot` is equivalent to `isot(t; digits = 3)`.
+
+The output has the form `YYYY-MM-DDTHH:MM:SS`, followed by fractional seconds when `digits > 0`.
+It does not include a scale or time zone suffix. Rounding carries into the next minute, hour,
+or date as needed. UTC output can include `23:59:60` during a positive leap second.
+
+# Notes
+- `digits` must be between 0 and 12; other values throw an error.
+- For `Time{Float64}`, fractional-day resolution is on the order of 10 ps. Extra displayed digits
+  do not guarantee extra accuracy; precision depends on the input and numeric type.
+- Nonfinite dates and dates outside the supported calendar range throw an error.
+
+# Returns
+The timestamp as a `String`.
+
+# Examples
+```jldoctest
+t = Time(2451545.0, 0.25, TT(), JD())
+
+println(isot(t; digits = 6))
+
+# output
+
+2000-01-01T18:00:00.000000
+```
 """
-function _to_isot(t::Time)
-    y, m, d, h, mi, s, f = d2dtf(t.scale, 3, t.jd1, t.jd2)
-    return @sprintf("%04d-%02d-%02dT%02d:%02d:%02d.%03d", y, m, d, h, mi, s, f)
+function isot(t::Time; digits::Integer = 3)
+    0 <= digits <= 12 || throw(ArgumentError("isot: digits runs from 0 to 12; got $digits."))
+    isfinite(t.jd1 + t.jd2) || throw(ArgumentError(
+        "Time: a time whose Julian date is $(t.jd1 + t.jd2) has no calendar date to write."))
+    y, m, d, h, mi, s, f = d2dtf(_scale_of(t), digits, t.jd1, t.jd2)
+    whole = @sprintf("%04d-%02d-%02dT%02d:%02d:%02d", y, m, d, h, mi, s)
+    return digits == 0 ? whole : whole * "." * lpad(string(f), digits, '0')
 end
+
+_to_isot(t::Time) = isot(t)
 
 """
     _from_format(value::Real, scale::Symbol, format::Symbol) -> Time{T}
 
-Construct a Time{T} from a JD/MJD numeric value, preserving T = typeof(value).
+Create a `Time{T}` from a JD or MJD value, preserving `T = typeof(value)`.
+Integer input is promoted to floating point so the date can include a fractional day.
 """
+_from_format(value::Integer, scale::Symbol, format::Symbol) = _from_format(float(value), scale, format)
+
 function _from_format(value::Real, scale::Symbol, format::Symbol)
     T = typeof(value)
     if format == :jd
@@ -55,17 +87,28 @@ function _from_format(value::Real, scale::Symbol, format::Symbol)
     end
 end
 
-"""
-    _isot_to_date(isostr::String) → Tuple{Int, Int, Int, Int, Int, Real}
+# The checks a string and calendar fields share. `date` is how the input reads in the message.
+function _check_calendar_fields(date, year, month, day, hour, minute)
+    1 <= month <= 12 || throw(ArgumentError("Time: the month must be between 1 and 12; got $month."))
+    1 <= day <= _days_in_month(year, month) || throw(ArgumentError(
+        "Time: $date is not a date; $(_MONTH_NAMES[month]) $year has $(_days_in_month(year, month)) days."))
+    0 <= hour < 24 || throw(ArgumentError("Time: the hour must be between 0 and 23; got $hour."))
+    0 <= minute < 60 || throw(ArgumentError("Time: the minute must be between 0 and 59; got $minute."))
+    return nothing
+end
 
-Validate and parse an ISO 8601 string of the form `"YYYY-MM-DDTHH:MM:SS.sss"`.
-Returning calendar fields: `(year, month, day, hour, minute, second)`.
 """
-function _isot_to_date(isostr::String)
-    # Match ISO 8601 format with optional fractional seconds
-    m = match(r"^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2}(?:\.\d+)?)$", isostr)
+    _isot_to_date(isostr::AbstractString) → Tuple{Int, Int, Int, Int, Int, Real}
+
+Parse and validate an ISOT timestamp, returning `(year, month, day, hour, minute, second)`.
+"""
+function _isot_to_date(isostr::AbstractString)
+    # The form this package reads, with optional fractional seconds
+    m = match(r"\A([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2}(?:\.[0-9]+)?)\z", isostr)
     if m === nothing
-        throw(ArgumentError("Time: Invalid ISO 8601 format: $isostr"))
+        throw(ArgumentError("Time: \"$isostr\" is not in the form YYYY-MM-DDTHH:MM:SS with optional " *
+                            "decimal seconds. The time of day is required, and the scale comes from " *
+                            "the tag, so there is no time zone suffix."))
     end
 
     y  = parse(Int, m.captures[1])
@@ -75,21 +118,8 @@ function _isot_to_date(isostr::String)
     mi = parse(Int, m.captures[5])
     s  = parse(Float64, m.captures[6])
 
-    # Semantic range checks
-    if !(1 <= mth <= 12)
-        throw(ArgumentError("Month must be between 1 and 12. Got: $mth"))
-    end
-    if !(1 <= d <= _days_in_month(y, mth))
-        throw(ArgumentError("Time: $isostr is not a date; " *
-                            "$(_MONTH_NAMES[mth]) $y has $(_days_in_month(y, mth)) days."))
-    end
-    if !(0 <= h < 24)
-        throw(ArgumentError("Hour must be between 0 and 23. Got: $h"))
-    end
-    if !(0 <= mi < 60)
-        throw(ArgumentError("Minute must be between 0 and 59. Got: $mi"))
-    end
-    
-    return (y, mth, d, h, mi, s) 
+    _check_calendar_fields(isostr, y, mth, d, h, mi)
+
+    return (y, mth, d, h, mi, s)
 end
 

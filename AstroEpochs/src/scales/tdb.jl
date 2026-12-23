@@ -9,20 +9,21 @@
 #
 # ─────────────────────────────── TDB − TT ─────────────────────────────────
 #
-# `tdb_minus_tt(jd1, jd2)` is the one function the scale conversions call for TDB − TT. It evaluates
-# `dtdb` at the geocentre, as Astropy does when a Time has no location. The series agrees with
-# ephemeris-based TDB to a few nanoseconds over 1600-2200.
+# `_tdb_minus_tt_parts(jd1, jd2)` is the one function the scale conversions call for TDB − TT. It
+# evaluates `dtdb` at the geocenter, as Astropy does when a Time has no location. ERFA documents the
+# series as agreeing with ephemeris-based TDB to a few nanoseconds over 1600-2200; AstroEpochs has
+# not checked that against an ephemeris.
 #
-# To use a different model, for example one computed from a planetary ephemeris, replace the body
-# of `tdb_minus_tt` or dispatch it on a model type; nothing else in AstroEpochs computes TDB − TT.
+# A different geocentric model would change this one function and nothing else. An observer's terms
+# are the public `tdb_minus_tt(t, position)`, which is not part of a scale conversion.
 
 """
-    tdb_minus_tt(jd1, jd2) -> seconds
+    _tdb_minus_tt_parts(jd1, jd2) -> seconds
 
 TDB − TT at the two-part Julian date `jd1 + jd2`, which may be in TT or TDB (the difference is
-below a picosecond), evaluated at the geocentre.
+below a picosecond), evaluated at the geocenter.
 """
-tdb_minus_tt(jd1, jd2) = dtdb(jd1, jd2, 0.0, 0.0, 0.0, 0.0)
+_tdb_minus_tt_parts(jd1, jd2) = dtdb(jd1, jd2, 0.0, 0.0, 0.0, 0.0)
 # The observer arguments are plain constants, not zeros of the date's type: the geocentric result
 # does not depend on them, and ForwardDiff's `rem` gives a NaN derivative at an argument of exactly
 # zero, which `u * sin(...)` would then carry into the result even though u is zero.
@@ -32,7 +33,7 @@ tdb_minus_tt(jd1, jd2) = dtdb(jd1, jd2, 0.0, 0.0, 0.0, 0.0)
 
 ERFA's `eraDtdb`: TDB − TT at the TDB (or TT) date `date1 + date2`, for an observer at longitude
 `elong` [rad], distance `u` [km] from the Earth's spin axis and `v` [km] north of the equatorial
-plane, at UT1 fraction of day `ut`. With `u = v = 0` the observer is at the geocentre and `ut`
+plane, at UT1 fraction of day `ut`. With `u = v = 0` the observer is at the geocenter and `ut`
 and `elong` have no effect.
 """
 function dtdb(date1, date2, ut, elong, u, v)
@@ -40,7 +41,9 @@ function dtdb(date1, date2, ut, elong, u, v)
     t = ((date1 - 2451545.0) + date2) / 365250.0
 
     # ── topocentric terms ──
-    tsol  = rem(ut, 1.0) * 6.283185307179586476925287 + elong
+    # ERFA's `rem(ut, 1.0)`, to the bit, with a derivative at a whole day, where `rem` of a dual
+    # number gives NaN. UTC midnight is a common time tag.
+    tsol  = (ut - trunc(ut)) * 6.283185307179586476925287 + elong
     w     = t / 3600.0
     elsun = rem(280.46645683 + 1296027711.03429 * w, 360.0) * 1.745329251994329576923691e-2
     emsun = rem(357.52910918 + 1295965810.481 * w, 360.0) * 1.745329251994329576923691e-2

@@ -44,10 +44,9 @@ using SatelliteToolboxTransformations: EopIau1980, EopIau2000A, read_iers_eop
 """
     AbstractFrameTheory
 
-Supertype for the Earth precession-nutation theory in force.
+Supertype for Earth precession-nutation models.
 
-The theory names the *model*, not the data product: which EOP series is
-required follows from it and is not something a caller selects.
+The theory names the model, and the model determines which EOP series it uses.
 
 See also: [`FK5`](@ref), [`IAU2006`](@ref), [`frame_theory`](@ref).
 
@@ -64,7 +63,7 @@ abstract type AbstractFrameTheory <: AbstractOrientationModel end
 # A frame theory is Earth's orientation model, but its rotation is the ITRF
 # chain, which reads UT1 and TT and lives in AstroFrames. A TDB Julian date alone
 # cannot give it, so this points there rather than approximating.
-function body_axes_rotation(th::AbstractFrameTheory, naifid::Integer, jd_tdb::Real)
+function body_axes_rotation(th::AbstractFrameTheory, naifid::Integer, ::Time)
     throw(ArgumentError(
         "$(th) is Earth's orientation, the ITRF chain, which needs UT1 and TT as well " *
         "as TDB. Evaluate it with AstroFrames: `body_fixed_rotation($(th), 399, epoch)` " *
@@ -77,8 +76,7 @@ _orients(::AbstractFrameTheory, naifid) = naifid == 399
 """
     FK5()
 
-IAU-76 precession with IAU-80 nutation, the classical system, and the one heritage
-tools and GMAT use. Uses the IERS IAU-1980 EOP series.
+The classical IAU-76 precession and IAU-80 nutation model. Uses the IERS IAU 1980 EOP series.
 
 # Example
 ```jldoctest
@@ -93,8 +91,8 @@ struct FK5 <: AbstractFrameTheory end
 """
     IAU2006()
 
-IAU-2006/2010 precession-nutation, CIO-based, which is the modern standard. Uses
-the IERS IAU-2000A EOP series.
+IAU 2006 precession with IAU 2000A nutation, using the chain based on the Celestial Intermediate
+Origin. This is the default. Uses the IERS IAU 2000A EOP series.
 
 # Example
 ```jldoctest
@@ -129,12 +127,10 @@ export EopValues, AbstractEopCorrection, eop_correction, eop_corrections, set_eo
 """
     frame_theory() -> AbstractFrameTheory
 
-Earth precession-nutation theory in force for this session. Defaults to
-[`IAU2006`](@ref).
+Return the active Earth precession-nutation theory. The default is [`IAU2006`](@ref).
 
-This selects the default chain when a transform's endpoints do not name a
-branch. It does not restrict which EOP data is available, since both series can
-be loaded at once (see [`eop`](@ref)).
+This selects the default chain when a transform's endpoints do not name a branch. It does not
+restrict which EOP data is available, since both series can be loaded at once (see [`eop`](@ref)).
 
 # Returns
 The active [`AbstractFrameTheory`](@ref).
@@ -154,9 +150,8 @@ frame_theory() = _frame_theory[]
 
 Set the Earth precession-nutation theory for this session.
 
-Changing it changes computed results, because the two theories are different
-physical models. A result that has to be reproducible is recorded with the theory
-that produced it.
+Changing it changes computed results, because the two theories are different physical models.
+Record the selected theory with your results so the calculation can be reproduced.
 
 The theory is Earth's orientation model, so `set_orientation!(earth, theory)`
 is the same call. It governs Earth frames, the default EOP series, and Earth
@@ -186,11 +181,10 @@ end
 
 EOP table for `theory`, or for the active theory if none is given.
 
-Each theory's table occupies its own slot and fills on first use, so both can
-be live simultaneously and asking for one never fetches the other. The table is
-read from the cached IERS file, which is downloaded when it is missing or a week
-old. Each series has more than one source, IERS first and then the US Naval
-Observatory; when none can be reached a cached copy is used, with a warning
+Each theory has a separate table that loads on first use and stays in memory for the session, so
+asking for one never fetches the other. The table is read from the cached IERS file, which is
+downloaded when it is missing or a week old. Each series has more than one source, IERS first and
+then the US Naval Observatory. When none can be reached a cached copy is used, with a warning
 giving its age.
 
 Thread-safe.
@@ -200,6 +194,8 @@ An `EopIau1980` table for `FK5()` or an `EopIau2000A` table for `IAU2006()`.
 
 # Example
 ```julia
+using AstroUniverse
+
 table = eop(IAU2006())
 ```
 """
@@ -214,20 +210,23 @@ eop() = eop(frame_theory())
 """
     set_eop!(table) -> table
 
-Install a pre-built EOP table (`EopIau1980` or `EopIau2000A`).
+Install an EOP table, an `EopIau1980` or `EopIau2000A`, for the current Julia session.
 
-The table's type selects its slot, so installing one never disturbs the other.
-Bypasses disk and network entirely.
+The table's type determines which series is replaced, and the other is unchanged. Installing a
+table does not read files or use the network.
 
-A reproducible run is one whose numbers do not move between sessions: a
-Monte-Carlo, a regression, a delivered analysis. Install both tables up front for
-one, which is the only way to guarantee that no evaluation reaches the network.
+For repeatable EOP results, install saved tables or load local files with [`eop_load`](@ref) before
+evaluating transformations, for every series your calculation uses. SPICE kernels are managed
+separately and must also be in the cache for a run with no network.
 
 # Returns
 The installed table.
 
 # Example
 ```julia
+using AstroUniverse
+
+table = eop(IAU2006())
 set_eop!(table)
 ```
 """
@@ -248,15 +247,17 @@ end
 """
     eop_load(path::AbstractString; theory = frame_theory(), bulletin = :A) -> table
 
-Parse an IERS EOP file from `path` for `theory` and install it in that
-theory's slot. Does not touch the network.
+Read a local IERS EOP file and install its table for `theory`. Does not use the network.
+
+The file gets the format and finite-value checks a download gets. It does not have to reach today,
+so a historical file loads.
 
 A finals file carries two sets of values on each line: the rapid values of IERS
 Bulletin A, and for past dates the final values of Bulletin B. `bulletin = :A`
 reads the rapid values throughout. `bulletin = :B` reads the final polar motion,
 UT1−UTC and celestial pole offsets wherever Bulletin B has them and the rapid
-values after, which is what a reconstruction of past data should use. Bulletin B
-has no length of day, so LOD and the uncertainties are Bulletin A's either way.
+values after. Bulletin B has no length of day, so LOD and the uncertainties are
+Bulletin A's either way.
 
 # Arguments
 - `path`: an IERS finals file, either the CSV the IERS data centre publishes
@@ -265,11 +266,15 @@ has no length of day, so LOD and the uncertainties are Bulletin A's either way.
   from the file.
 - `theory`: the theory the file is for. A `finals2000A` file carries the IAU
   2000A offsets [`IAU2006`](@ref) needs, a `finals` file the IAU 1980
-  corrections [`FK5`](@ref) needs.
+  corrections [`FK5`](@ref) needs, and a file of the other series is refused.
 - `bulletin`: `:A` for the rapid values, `:B` for the final values where published.
 
 # Returns
 The parsed and installed EOP table.
+
+# Notes
+A table's columns do not end together. Past its polar motion and UT1−UTC, the end values are
+held with a warning. LOD and the celestial pole offsets can end earlier and are held without one.
 
 # Example
 ```julia
@@ -293,9 +298,16 @@ function eop_load(path::AbstractString;
             push!(temporary, csv)
             _finals_to_csv(path, csv, theory)
         end
+        _check_eop_series(csv, theory, path)
         if bulletin === :B
             csv = _finals_with_bulletin_b(csv)
             push!(temporary, csv)
+        end
+        try
+            _check_eop_csv(csv)
+        catch err
+            err isa ErrorException || rethrow()
+            throw(ArgumentError("eop_load: $(path): $(err.msg)."))
         end
         return set_eop!(read_iers_eop(csv, _stb_theory_symbol(theory)))
     finally
@@ -339,16 +351,17 @@ end
 Download the latest EOP series for `theory` now, bypassing the freshness check,
 and install it in that theory's slot.
 
-The sources are tried in order, IERS first and then the US Naval Observatory.
-Unlike the refresh `eop` makes when the cache is a week old, this throws when
-no source supplies usable data, because a caller who asks for a refresh wants to
-know it did not happen. The cached copy is left as it was.
+The sources are tried in order, IERS first and then the US Naval Observatory. Unlike the refresh
+`eop` makes when the cache is a week old, this throws an error if all sources fail. The existing
+cached file is preserved.
 
 # Returns
 The downloaded and installed EOP table.
 
 # Example
 ```julia
+using AstroUniverse
+
 table = eop_refresh!(; theory = IAU2006())
 ```
 """
@@ -375,7 +388,7 @@ interpolation, or offsets estimated in a fit.
 
 A subtype implements
 
-    eop_correction(model, jd_utc, jd_tt) -> (x, y, ut1_utc, lod)
+    eop_correction(model, jd_utc, jd_tt) -> (x = ..., y = ..., ut1_utc = ..., lod = ...)
 
 returning a `NamedTuple` with those four names: what to add to polar motion `x`
 and `y` in arcseconds, to UT1−UTC in seconds and to the length of day in
@@ -410,6 +423,22 @@ abstract type AbstractEopCorrection end
 
 What `model` adds to the daily EOP table at an epoch; see
 [`AbstractEopCorrection`](@ref) for the contract a model implements.
+
+# Returns
+A `NamedTuple` with the names `x`, `y`, `ut1_utc` and `lod`.
+
+# Example
+```jldoctest
+using AstroUniverse
+
+struct NoShift <: AbstractEopCorrection end
+AstroUniverse.eop_correction(::NoShift, jd_utc, jd_tt) = (x = 0.0, y = 0.0, ut1_utc = 0.0, lod = 0.0)
+
+eop_correction(NoShift(), 2460000.5, 2460000.5008).x
+
+# output
+0.0
+```
 """
 function eop_correction end
 
@@ -420,6 +449,9 @@ const _eop_corrections = Ref{Vector{AbstractEopCorrection}}(AbstractEopCorrectio
 
 The corrections added to the daily EOP table in this session, in the order they
 are applied. Empty by default, so Earth orientation is the table alone.
+
+# Returns
+The installed vector of corrections.
 
 # Example
 ```jldoctest
@@ -440,16 +472,18 @@ Install the corrections added to the daily EOP table for this session, replacing
 any installed before. An empty vector removes them all.
 
 The corrections change every Earth-fixed result: frame transformations, ground
-station states and the orientation of Earth gravity. A result that has to be
-reproducible is recorded with the corrections that produced it.
+station states and the orientation of Earth gravity. Record the installed corrections with your
+results so the calculation can be reproduced.
 
 # Returns
 The installed vector.
 
 # Example
 ```julia
-set_eop_corrections!([OceanTideEop(), LibrationEop()])
-set_eop_corrections!([])                                 # the table alone
+using EpicycleEnterprise                 # provides IersSubdaily
+
+set_eop_corrections!([IersSubdaily()])
+set_eop_corrections!([])                 # the table alone
 ```
 """
 function set_eop_corrections!(models::AbstractVector)
@@ -526,8 +560,8 @@ here reaches all of them.
   form to use otherwise.
 
 # Returns
-An [`EopValues`](@ref). The numeric type follows the epoch, so a dual-number date
-gives dual-number values.
+An [`EopValues`](@ref). The numeric type follows the epoch and the corrections, so a
+dual-number date or an estimated offset gives dual-number values.
 
 # Example
 ```julia
@@ -551,10 +585,15 @@ const _TT_MINUS_TAI = 32.184
 # The UTC Julian date as an ordinary date, every day 86400 s long. AstroEpochs' own UTC
 # stretches a leap-second day over 86401 s, which the IERS tables do not; its date still
 # indexes the leap-second table correctly, so TAI − UTC is read from it and the date formed
-# from TT, which has no leap seconds.
+# from TT, which has no leap seconds. During 23:59:60 the ordinary date has already reached the
+# next day while TAI − UTC is still today's, so the date stays on this side of midnight until
+# midnight; otherwise UT1−UTC jumps a second early. AstroFrames' `EpochScales` does the same.
 function _ordinary_utc_jd(t::Time)
-    dat = AstroEpochs.tai_minus_utc(t.utc.jd - 2451545.0)
-    return t.tt.jd1 + (t.tt.jd2 - (_TT_MINUS_TAI + dat) / 86_400)
+    dat = AstroEpochs.tai_minus_utc(t)
+    ordinary = t.tt.jd1 + (t.tt.jd2 - (_TT_MINUS_TAI + dat) / 86_400)
+    utc = t.utc
+    day = utc.jd1 + floor(utc.jd2 + 0.5) - 0.5
+    return min(ordinary, prevfloat(day + 1))
 end
 
 # The tables come out of abstractly typed slots, so these read them behind a barrier where the
@@ -574,15 +613,17 @@ function _eop_values(theory::FK5, table::EopIau1980, jd_utc::T) where {T<:Real}
 end
 
 
-function _corrected(v::EopValues{Th, T}, models::Vector{AbstractEopCorrection}, jd_utc,
-                    jd_tt) where {Th, T}
+function _corrected(v::EopValues{Th}, models::Vector{AbstractEopCorrection}, jd_utc,
+                    jd_tt) where {Th}
     isempty(models) && return v
     x, y, ut1_utc, lod = v.x, v.y, v.ut1_utc, v.lod
     for m in models
         c = eop_correction(m, jd_utc, jd_tt)
-        x += T(c.x); y += T(c.y); ut1_utc += T(c.ut1_utc); lod += T(c.lod)
+        x += c.x; y += c.y; ut1_utc += c.ut1_utc; lod += c.lod
     end
-    return EopValues{Th, T}(v.theory, x, y, ut1_utc, lod, v.celestial_pole)
+    # A correction estimated in a fit carries derivatives though the date does not.
+    T = promote_type(typeof(x), typeof(y), typeof(ut1_utc), typeof(lod), eltype(v.celestial_pole))
+    return EopValues{Th, T}(v.theory, x, y, ut1_utc, lod, T.(v.celestial_pole))
 end
 
 # Outside the table SatelliteToolboxTransformations holds the end values, and the rotation stays
@@ -626,10 +667,24 @@ function _load_eop!(theory::AbstractFrameTheory)
         slot = _eop_slot(theory)
         # Re-check under the lock: another task may have filled it while we
         # waited.
-        slot[] === nothing &&
-            (slot[] = read_iers_eop(_eop_file(theory), _stb_theory_symbol(theory)))
+        slot[] === nothing && (slot[] = _read_cached_eop(theory))
         return slot[]
     end
+end
+
+# A cached file that cannot be read is as good as none, so it is replaced rather than left to block
+# Earth orientation until it ages out. With no source to replace it, the error says so and the file
+# stays.
+function _read_cached_eop(theory)
+    path = _eop_file(theory)
+    try
+        return read_iers_eop(path, _stb_theory_symbol(theory))
+    catch err
+        err isa InterruptException && rethrow()
+        @warn "The cached Earth orientation file $(path) cannot be read, so it is being " *
+              "downloaded again: $(_one_line(err))"
+    end
+    return read_iers_eop(_eop_file(theory; refresh = true), _stb_theory_symbol(theory))
 end
 
 # --- Sources and the cache ---------------------------------------------------
@@ -763,6 +818,7 @@ function _download_eop!(path, source::_EopSource, theory)
         else
             _replace_file(raw, csv)
         end
+        _check_eop_series(csv, theory, source.url)
         read_iers_eop(csv, _stb_theory_symbol(theory))
         last = _check_eop_csv(csv)
         last >= _today_mjd() || error(
@@ -779,9 +835,62 @@ end
 # UT1-UTC, LOD and their errors, and the nutation corrections of both theories with their errors.
 # The 33-column layout lacks the four polar-motion rate columns, so the later columns move up four.
 function _eop_value_columns(ncol)
-    ncol == 37 && return (ut1 = 15, all = [6:9; 15:18; 20:27])
-    ncol == 33 && return (ut1 = 11, all = [6:9; 11:14; 16:23])
+    ncol == 37 && return (ut1 = 15, dpsi = 20, dx = 24, all = [6:9; 15:18; 20:27])
+    ncol == 33 && return (ut1 = 11, dpsi = 16, dx = 20, all = [6:9; 11:14; 16:23])
     error("an IERS CSV has 33 or 37 columns; this one has $(ncol)")
+end
+
+# The fixed-width files of the two series have one layout, with different quantities in their
+# nutation columns, so a file of the wrong series reads without complaint unless the values are
+# looked at. They are easily told apart: since 1995 (MJD 50000) dPsi has stayed well above this
+# limit in milliarcseconds, and dX well below it. Earlier years are left unjudged, since dPsi
+# passes through zero in the 1980s.
+const _EOP_SERIES_LIMIT_MAS = 10.0
+const _EOP_SERIES_FROM_MJD = 50_000.0
+
+_eop_series_text(::FK5) = "the IAU 1980 corrections dPsi, dEpsilon, the series FK5() uses"
+_eop_series_text(::IAU2006) = "the IAU 2000A offsets dX, dY, the series IAU2006() uses"
+_eop_series_file(::FK5) = "finals"
+_eop_series_file(::IAU2006) = "finals2000A"
+_other_theory(::FK5) = IAU2006()
+_other_theory(::IAU2006) = FK5()
+
+"""
+    _check_eop_series(csv, theory, source)
+
+Throw when the nutation columns of an IERS CSV belong to the other series. `source` names the file
+in the message. A file with no nutation values at all is left to the reader.
+"""
+function _check_eop_series(csv, theory::AbstractFrameTheory, source)
+    wanted, other = Bool[], false
+    recent = Float64[]
+    open(csv) do io
+        cols = _eop_value_columns(count(==(';'), readline(io)) + 1)
+        here, there = theory isa FK5 ? (cols.dpsi, cols.dx) : (cols.dx, cols.dpsi)
+        for line in eachline(io)
+            f = split(line, ';')
+            length(f) >= max(here, there) || continue
+            other |= !isempty(f[there])
+            v = tryparse(Float64, f[here])
+            v === nothing && continue
+            push!(wanted, true)
+            mjd = tryparse(Float64, f[1])
+            mjd !== nothing && mjd >= _EOP_SERIES_FROM_MJD && push!(recent, abs(v))
+        end
+    end
+    wrong = if isempty(wanted)
+        other
+    elseif isempty(recent)
+        false
+    else
+        typical = sort!(recent)[(length(recent) + 1) ÷ 2]
+        theory isa FK5 ? typical < _EOP_SERIES_LIMIT_MAS : typical > _EOP_SERIES_LIMIT_MAS
+    end
+    wrong || return nothing
+    throw(ArgumentError(
+        "$(source) holds $(_eop_series_text(_other_theory(theory))), and this load is for " *
+        "$(theory). Load it with `theory = $(_other_theory(theory))`, or load a " *
+        "$(_eop_series_file(theory)) file for $(theory)."))
 end
 
 """

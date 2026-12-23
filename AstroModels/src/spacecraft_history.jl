@@ -141,8 +141,7 @@ same_time = to_float64(time)  # Returns input unchanged
 ```
 """
 to_float64(t::Time{Float64}) = t  # No-op for Float64
-to_float64(t::Time) = AstroEpochs._time_jd(_value_to_float64(t.jd1), _value_to_float64(t.jd2),
-                                            getfield(t, :scale), getfield(t, :format))
+to_float64(t::Time) = Time(Time(_value_to_float64(t.jd1), _value_to_float64(t.jd2), t.scale, JD()), t.format)
 
 """
     to_float64(state::CartesianState{Float64})
@@ -205,19 +204,11 @@ function Base.show(io::IO, segment::HistorySegment)
         start_time = segment.times[1]
         end_time = segment.times[end]
         
-        # Use sprint to get compact representation
-        start_io = IOBuffer()
-        print(start_io, start_time)
-        start_lines = split(String(take!(start_io)), '\n')
-        start_value = strip(split(start_lines[2], '=')[2])  
-        
-        end_io = IOBuffer()
-        print(end_io, end_time)
-        end_lines = split(String(take!(end_io)), '\n')
-        end_value = strip(split(end_lines[2], '=')[2])
-        
-        # Format scale (handle symbol -> uppercase string)
-        scale_str = uppercase(string(start_time.scale))
+        start_value = _time_in_its_format(start_time)
+        end_value = _time_in_its_format(end_time)
+
+        # The scale by name, such as TDB
+        scale_str = string(nameof(typeof(start_time.scale)))
         
         println(io, "  Start Time: ", start_value, " ", scale_str)
         println(io, "  End Time: ", end_value, " ", scale_str)
@@ -235,6 +226,13 @@ function Base.show(io::IO, segment::HistorySegment)
     # Metadata count
     n_metadata = length(segment.metadata)
     print(io, "  Metadata: ", n_metadata, n_metadata == 1 ? " entry" : " entries")
+end
+
+# The time's value as its format writes it, for a summary line.
+function _time_in_its_format(t::Time)
+    t.format === MJD() && return t.mjd
+    t.format === ISOT() && isfinite(t.jd) && return t.isot
+    return t.jd
 end
 
 #==============================================================================
