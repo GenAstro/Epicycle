@@ -42,7 +42,8 @@ using AstroUniverse
         
         @test length(history) == 2
         @test !isempty(history)
-        @test history.segments === segments
+        @test history.segments == segments
+        @test history.segments !== segments     # its own list: changes go through the history
     end
     
     #==========================================================================
@@ -241,64 +242,39 @@ using AstroUniverse
     ==========================================================================#
     
     @testset "Show - Empty History" begin
-        history = SpacecraftHistory()
-        str = sprint(show, history)
-        
-        @test contains(str, "SpacecraftHistory")
-        @test contains(str, "0 segments")
-        @test contains(str, "0 total points")
+        str = sprint(show, SpacecraftHistory())
+        @test str == "SpacecraftHistory, 0 segments"
     end
-    
+
     @testset "Show - Single Segment" begin
-        seg = HistorySegment(coord_sys, name="test_segment")
-        history = SpacecraftHistory([seg])
+        history = SpacecraftHistory([HistorySegment(coord_sys, name="test_segment")])
         str = sprint(show, history)
-        
-        @test contains(str, "1 segment")
-        @test contains(str, "0 total points")
-        @test contains(str, "test_segment")
-        @test contains(str, "[1]")
+        @test startswith(str, "SpacecraftHistory, 1 segment\n")
+        @test contains(str, "  1  test_segment  no states")
     end
-    
+
     @testset "Show - Multiple Segments" begin
         seg1 = HistorySegment([t1], [state1], coord_sys, name="seg1")
         seg2 = HistorySegment([t1, t2], [state1, state2], coord_sys, name="seg2")
         seg3 = HistorySegment(coord_sys)  # unnamed
-        history = SpacecraftHistory([seg1, seg2, seg3])
-        
-        str = sprint(show, history)
-        
-        @test contains(str, "3 segments")
-        @test contains(str, "3 total points")
-        @test contains(str, "[1] seg1: 1 point")
-        @test contains(str, "[2] seg2: 2 points")
-        @test contains(str, "[3] (unnamed): 0 points")
+        str = sprint(show, SpacecraftHistory([seg1, seg2, seg3]))
+        lines = split(str, '\n')
+        @test startswith(lines[1], "SpacecraftHistory, 3 segments, ")
+        @test occursin(r"^  1  seg1       \S+ +1 state$", lines[2])
+        @test occursin(r"^  2  seg2       \S+ to \S+   2 states$", lines[3])
+        @test lines[4] == "  3  (unnamed)  no states"
+        # The one-state row's count lines up with the others
+        @test first(findfirst("1 state", lines[2])) == first(findfirst("2 states", lines[3]))
     end
-    
-    @testset "Show - Pluralization" begin
-        # Test singular forms
-        seg_single = HistorySegment([t1], [state1], coord_sys)
-        hist_single = SpacecraftHistory([seg_single])
-        str_single = sprint(show, hist_single)
-        @test contains(str_single, "1 segment")
-        @test contains(str_single, "1 point")
-        
-        # Test plural forms
-        seg_plural = HistorySegment([t1, t2], [state1, state2], coord_sys)
-        hist_plural = SpacecraftHistory([seg_plural, seg_plural])
-        str_plural = sprint(show, hist_plural)
-        @test contains(str_plural, "2 segments")
-        @test contains(str_plural, "4 total points")
-    end
-    
-    @testset "Show - Unnamed Segments" begin
-        unnamed1 = HistorySegment(coord_sys)
-        unnamed2 = HistorySegment(coord_sys, name="")
-        history = SpacecraftHistory([unnamed1, unnamed2])
-        
-        str = sprint(show, history)
-        @test occursin(r"\[1\] \(unnamed\)", str)
-        @test occursin(r"\[2\] \(unnamed\)", str)
+
+    @testset "Show - overlaps and repeats" begin
+        seg2 = HistorySegment([t1, t2], [state1, state2], coord_sys, name="seg2")
+        str = sprint(show, SpacecraftHistory([seg2, HistorySegment([t1, t2], [state1, state1], coord_sys)]))
+        @test contains(str, "Segments 1 and 2 overlap from ")
+        @test contains(str, "; overlap = :error")
+        str = sprint(show, SpacecraftHistory([seg2, seg2]))
+        @test contains(str, "Segment 2 repeats segment 1")
+        @test !contains(str, "overlap from")
     end
     
     #==========================================================================
@@ -437,8 +413,11 @@ using AstroUniverse
         seg1 = HistorySegment(coord_sys, name="solution_1")
         seg2 = HistorySegment(coord_sys, name="iteration_1")
         
-        history = SpacecraftHistory([seg1], [seg2], false, true)
-        
+        history = SpacecraftHistory([seg1])
+        history.record_segments = false
+        history.record_iterations = true
+        push_segment!(history, seg2)
+
         @test length(history.segments) == 1
         @test length(history.iterations) == 1
         @test history.record_segments == false

@@ -106,8 +106,9 @@ const statusEl= document.getElementById('status');
 const layoutBtn = document.getElementById('layoutBtn');
 
 // A tab may be scoped to a subset of panels with ?panels=id1,id2. The panels themselves are
-// one set on one server; this only decides which of them this tab draws.
-const scopeParam = new URLSearchParams(location.search).get('panels');
+// one set on one server; this only decides which of them this tab draws. A VS Code tab holds the
+// page itself rather than its address, so Julia writes the scope into window.DASHBOARD_PANELS.
+const scopeParam = window.DASHBOARD_PANELS ?? new URLSearchParams(location.search).get('panels');
 const scope = scopeParam ? scopeParam.split(',').map(s => s.trim()).filter(Boolean) : null;
 const inScope = p => !scope || scope.includes(p.id) || scope.includes(p.title);
 

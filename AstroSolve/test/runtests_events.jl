@@ -42,7 +42,7 @@ moi = ImpulsiveManeuver(
 
 # Define toi as a solver variable
 var_toi = SolverVariable(
-    calc = ManeuverCalc(toi, sat1, DeltaVVector()),
+    calc = Calc(delta_v, toi),
     name = "toi",
     lower_bound = [-1.0, 0.0, 0.0],
     upper_bound = [1.0, 0.0, 0.0]
@@ -50,7 +50,7 @@ var_toi = SolverVariable(
 
 # Define moi as a solver variable
 var_moi = SolverVariable(
-    calc = ManeuverCalc(moi, sat1, DeltaVVector()),
+    calc = Calc(delta_v, moi),
     name = "moi",
     lower_bound = [-1.0, 0.0, 0.0],
     upper_bound = [1.0, 0.0, 0.0]
@@ -59,9 +59,9 @@ var_moi = SolverVariable(
 @testset "Event Propagation Test" begin
 
     # === Define propagation function ===
-    prop_to_moi() = propagate!(prop, sat1, StopAt(sat1, PosDotVel(), 0.0; direction = -1))
+    prop_to_moi() = propagate!(prop, sat1, StopAt(position_dot_velocity, sat1; equals = 0.0, direction = -1))
 
-    propagate!(prop2, sat2, StopAt(sat2, PosDotVel(), 0.0; direction = -1))
+    propagate!(prop2, sat2, StopAt(position_dot_velocity, sat2; equals = 0.0, direction = -1))
 
     # === Create the Event ===
     prop_moi = Event(event = prop_to_moi)

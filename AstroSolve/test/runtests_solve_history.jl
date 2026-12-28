@@ -33,10 +33,10 @@ function setup_simple_target()
     # Create an impulsive maneuver (only V component will vary)
     toi = ImpulsiveManeuver(axes=VNB(), element1=0.1)
     
-    # Define DeltaVVector of toi as a solver variable
+    # Define the delta-V of toi as a solver variable
     # V component allowed to vary, N and B components constrained to zero
     var_toi = SolverVariable(
-        calc = ManeuverCalc(toi, sat, DeltaVVector()),
+        calc = Calc(delta_v, toi),
         name = "toi",
         lower_bound = [-10.0, 0.0, 0.0],
         upper_bound = [10.0, 0.0, 0.0],
@@ -57,7 +57,7 @@ function setup_simple_target()
     )
     
     # Create propagation event to apoapsis with position constraint
-    fun_prop_apo() = propagate!(prop, sat, StopAt(sat, PosDotVel(), 0.0; direction=-1))
+    fun_prop_apo() = propagate!(prop, sat, StopAt(position_dot_velocity, sat; equals = 0.0, direction=-1))
     prop_event = Event(
         name = "Propagate to Apoapsis",
         event = fun_prop_apo,

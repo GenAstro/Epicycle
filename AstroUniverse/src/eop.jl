@@ -278,7 +278,8 @@ held with a warning. LOD and the celestial pole offsets can end earlier and are 
 
 # Example
 ```julia
-table = eop_load("finals2000A.all.csv"; theory = IAU2006(), bulletin = :B)
+path = download("https://datacenter.iers.org/data/csv/finals2000A.all.csv")   # about 4 MB
+table = eop_load(path; theory = IAU2006(), bulletin = :B)
 ```
 """
 function eop_load(path::AbstractString;

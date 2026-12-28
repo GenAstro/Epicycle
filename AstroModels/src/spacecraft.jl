@@ -14,11 +14,20 @@ properties, visualization model, and optional trajectory history.
   The field is replaced by a mass model in a later release and the accessor is what keeps
   callers unchanged across that.
 - name::String — user label.
+- tracking_ids::Vector{String} — the spacecraft as its tracking files name it, one identifier or
+  several: its DSN spacecraft number in an ODF or TRK-2-34 file (`236`), its SIC in UTDF, its
+  target name in CRD (`"lageos1"`), its participant name in a TDM. Given as one value or a vector,
+  integers or text (`tracking_ids = [1234, "2026-012A"]`), and kept as text; an identifier with
+  leading zeros, such as `"00236"`, is given as text. Empty by default. A fit
+  with one spacecraft whose records name one unknown spacecraft pairs the two without it.
 - history::SpacecraftHistory — trajectory history organized into segments
 - coord_sys::CS — coordinate system (origin and axes) associated with the spacecraft.
 - cad_model::CADModel — 3D model for visualization
 - drag::Union{AbstractDragGeometry, Nothing} — drag geometry (e.g. `SphericalDrag`), or `nothing`
 - srp::Union{AbstractSRPGeometry, Nothing} — SRP geometry (e.g. `SphericalSRP`), or `nothing`
+- transponders::Vector{AbstractTransponder} — transponder models carried by the spacecraft.
+  Empty by default. [`transponder`](@ref) returns the single transponder of a spacecraft that
+  carries one.
 - save_history::Bool — whether propagators append a segment to `history` on each call.
   Default `true`; set `false` to skip the ephemeris save (useful for benchmarking or
   when only the final state is wanted).
@@ -58,13 +67,51 @@ mutable struct Spacecraft{S<:OrbitState, TT<:Time, CS<:AbstractCoordinateSystem,
     time::TT
     mass::T
     name::String
+    tracking_ids::Vector{String}
     history::SpacecraftHistory
     coord_sys::CS
     cad_model::CADModel
     drag::Union{AbstractDragGeometry, Nothing}
     srp::Union{AbstractSRPGeometry, Nothing}
+    transponders::Vector{AbstractTransponder}
     save_history::Bool
     notified::Set{Symbol}
+end
+
+"""
+    transponder(sc::Spacecraft) -> AbstractTransponder
+
+Return the transponder of a spacecraft that carries exactly one.
+
+# Arguments
+- `sc`: The spacecraft.
+
+# Returns
+The single element of `sc.transponders`.
+
+# Notes
+Throws an `ArgumentError` when `sc.transponders` is empty or has more than one element. A
+measurement on a spacecraft with several transponders must specify the transponder it uses.
+
+# Example
+```jldoctest
+struct DemoTransponder <: AbstractTransponder end
+sc = Spacecraft(transponders = [DemoTransponder()])
+transponder(sc) === sc.transponders[1]
+
+# output
+true
+```
+"""
+function transponder(sc::Spacecraft)
+    list = sc.transponders
+    length(list) == 1 && return list[1]
+    isempty(list) && throw(ArgumentError(
+        "transponder: $(sc.name) has no transponder. Construct the spacecraft with " *
+        "`transponders = [...]`."))
+    throw(ArgumentError(
+        "transponder: $(sc.name) has $(length(list)) transponders. A measurement on this " *
+        "spacecraft must specify the transponder it uses."))
 end
 
 """
@@ -114,6 +161,18 @@ total_mass(sc::Spacecraft) = getfield(sc, :mass)
     return getfield(sc, f)
 end
 
+# The identifiers a spacecraft or station has in its tracking files, given as one value or a
+# vector, integers or text, and kept as text: `236`, `"lageos1"`, `[1234, "2026-012A"]`. One value
+# and a vector accept the same things.
+_tracking_ids(v) = _tracking_ids([v])
+_tracking_ids(v::AbstractVector) = String[_tracking_id(x) for x in v if !(x isa AbstractString && isempty(x))]
+_tracking_id(x::AbstractString) = String(x)
+_tracking_id(x::Integer) = x isa Bool ? _not_an_id(x) : string(x)
+_tracking_id(x) = _not_an_id(x)
+_not_an_id(x) = throw(ArgumentError(
+    "tracking_ids are integers or text, one or a vector of them; got $(repr(x)). An identifier " *
+    "with leading zeros, such as \"00236\", is given as text"))
+
 @inline function Base.setproperty!(sc::Spacecraft, f::Symbol, v)
     if f === :mass
         throw(ErrorException(
@@ -122,6 +181,7 @@ end
             "a maneuver, or construct the spacecraft with the mass you want."))
     end
     f === :state && return setfield!(sc, :state, _as_orbit_state(sc, v))
+    f === :tracking_ids && return setfield!(sc, :tracking_ids, _tracking_ids(v))     # `sc.tracking_ids = 236`
     return setfield!(sc, f, convert(fieldtype(typeof(sc), f), v))
 end
 
@@ -169,7 +229,8 @@ The record lives on the spacecraft rather than in a table held by the caller. A 
 keyed on object identity sees every promoted or reconstructed copy as a new
 spacecraft, so under a solver it would warn once per iterate instead of once.
 `Base.promote` shares this set with the promoted copy for the same reason;
-`deepcopy` copies it, which carries the contents without aliasing.
+`deepcopy` copies it: the copy, an independent spacecraft, stays silent about notices
+already issued and issues its own once after that.
 """
 function notify_once!(sc::Spacecraft, tag::Symbol, message::AbstractString)
     tag in getfield(sc, :notified) && return false
@@ -186,19 +247,43 @@ Returns the type of the elements in the state vector of an OrbitState.
 state_eltype(os::OrbitState) = eltype(os.state)
 
 """
-    Spacecraft(state::Union{AbstractState,OrbitState}, time::TT; mass=1000.0, name="unnamed",
-               history=nothing, coord_sys=CoordinateSystem(earth, ICRF())) where {TT<:Time}
+    Spacecraft(state::Union{AbstractState,OrbitState}, time::TT;
+               mass = 1000.0, name = "unnamed", tracking_ids = String[], history = nothing,
+               coord_sys = CoordinateSystem(earth, ICRF()), cad_model = CADModel(),
+               drag = nothing, srp = nothing, transponders = AbstractTransponder[],
+               save_history = true) where {TT<:Time}
 
-Outer positional constructor for Spacecraft that promotes numeric types as needed.
+Construct a spacecraft, promoting the numeric types of state, time and mass to one type.
+The mass must be finite and not negative.
+
+# Arguments
+- `state`: The orbital state as an `AbstractState` or `OrbitState`. Required; Cartesian
+  position and velocity are in km and km/s.
+- `time`: The epoch as a `Time`. Required; its scale and format are retained.
+- `mass`: Total mass in kg; default `1000.0`. Must be finite and not negative.
+- `name`: The spacecraft's name in scripts and printed output; default `"unnamed"`.
+- `tracking_ids`: How tracking files name the spacecraft, one identifier or several.
+  Integers or text, kept as text; default `String[]`. Identifiers have no units.
+- `history`: A `SpacecraftHistory` to retain; default `nothing`, which creates an empty history.
+- `coord_sys`: The state's coordinate system; default `CoordinateSystem(earth, ICRF())`.
+- `cad_model`: Visualization configuration; default `CADModel()`.
+- `drag`: Drag geometry, or `nothing` by default. `SphericalDrag` stores a dimensionless
+  coefficient and an area in m².
+- `srp`: SRP geometry, or `nothing` by default. `SphericalSRP` stores a dimensionless
+  coefficient and an area in m².
+- `transponders`: The transponders the spacecraft carries; default `AbstractTransponder[]`.
+- `save_history`: Whether propagation records trajectory segments; default `true`.
 """
 function Spacecraft(state::Union{AbstractState,OrbitState}, time::TT;
     mass::Real = 1000.0,
     name::AbstractString = "unnamed",
+    tracking_ids = String[],
     history::Union{Nothing,SpacecraftHistory} = nothing,
     coord_sys::CS = CoordinateSystem(earth, ICRF()),
     cad_model::CADModel = CADModel(),
     drag::Union{AbstractDragGeometry, Nothing} = nothing,
     srp::Union{AbstractSRPGeometry, Nothing} = nothing,
+    transponders::AbstractVector = AbstractTransponder[],
     save_history::Bool = true,
     ) where {TT<:Time, CS<:AbstractCoordinateSystem}
 
@@ -217,8 +302,12 @@ function Spacecraft(state::Union{AbstractState,OrbitState}, time::TT;
 
     Tnum = promote_type(state_T, time_T, mass_T)
 
-    # Convert state to T if needed
-    os_T = state_eltype(os) === Tnum ? os : OrbitState(Tnum.(copy(os.state)), os.statetype)
+    isfinite(mass) && mass >= 0 || throw(ArgumentError(
+        "Spacecraft $name: mass must be finite and not negative; got $mass"))
+
+    # The state in T, always a copy, so a spacecraft never shares its state vector with the
+    # state it was built from or with another spacecraft.
+    os_T = OrbitState(Tnum.(copy(os.state)), os.statetype)
 
     # Mass in T
     mass_T = Tnum(mass)
@@ -230,33 +319,80 @@ function Spacecraft(state::Union{AbstractState,OrbitState}, time::TT;
     # History default: empty SpacecraftHistory
     hist_T = history === nothing ? SpacecraftHistory() : history
 
-    return Spacecraft{typeof(os_T), TTIME, CS, Tnum}(os_T, t_T, mass_T, String(name), hist_T,
-                                                     coord_sys, cad_model, drag, srp, save_history,
-                                                     Set{Symbol}())
+    return Spacecraft{typeof(os_T), TTIME, CS, Tnum}(os_T, t_T, mass_T, String(name), _tracking_ids(tracking_ids), hist_T,
+                                                     coord_sys, cad_model, drag, srp,
+                                                     Vector{AbstractTransponder}(transponders),
+                                                     save_history, Set{Symbol}())
 end
 
 """
     Spacecraft(; state = CartesianState([7000.0, 0.0, 0.0, 0.0, 7.5, 0.0]),
-                      time = Time("2015-09-21T12:23:12", UTC(), ISOT()),
-                      mass = 1000.0,
-                      name = "unnamed",
-                      history = nothing,
-                      coord_sys = CoordinateSystem(earth, ICRF()))
+                 time = Time("2015-09-21T12:23:12", UTC(), ISOT()),
+                 mass = 1000.0, name = "unnamed", tracking_ids = String[], history = nothing,
+                 coord_sys = CoordinateSystem(earth, ICRF()), cad_model = CADModel(),
+                 drag = nothing, srp = nothing, transponders = AbstractTransponder[],
+                 save_history = true)
 
-Kwarg outer constructor for Spacecraft with defaults for all fields.
+Construct a spacecraft with defaults for every keyword. The numeric types of state, time
+and mass are promoted to one type. The mass must be finite and not negative.
+
+# Arguments
+- `state`: The orbital state as an `AbstractState` or `OrbitState`; default
+  `CartesianState([7000.0, 0.0, 0.0, 0.0, 7.5, 0.0])`, in km and km/s.
+- `time`: The epoch as a `Time`; default `Time("2015-09-21T12:23:12", UTC(), ISOT())`.
+  Its scale and format are retained.
+- `mass`: Total mass in kg; default `1000.0`. Must be finite and not negative.
+- `name`: The spacecraft's name in scripts and printed output; default `"unnamed"`.
+- `tracking_ids`: How tracking files name the spacecraft, one identifier or several.
+  Integers or text, kept as text; default `String[]`. Identifiers have no units.
+- `history`: A `SpacecraftHistory` to retain; default `nothing`, which creates an empty history.
+- `coord_sys`: The state's coordinate system; default `CoordinateSystem(earth, ICRF())`.
+- `cad_model`: Visualization configuration; default `CADModel()`.
+- `drag`: Drag geometry, or `nothing` by default. `SphericalDrag` stores a dimensionless
+  coefficient and an area in m².
+- `srp`: SRP geometry, or `nothing` by default. `SphericalSRP` stores a dimensionless
+  coefficient and an area in m².
+- `transponders`: The transponders the spacecraft carries; default `AbstractTransponder[]`.
+- `save_history`: Whether propagation records trajectory segments; default `true`.
 """
 function Spacecraft(; state = CartesianState([7000.0, 0.0, 0.0, 0.0, 7.5, 0.0]),
                       time = Time("2015-09-21T12:23:12", UTC(), ISOT()),
                       mass = 1000.0,
                       name = "unnamed",
+                      tracking_ids = String[],
                       history = nothing,
                       coord_sys = CoordinateSystem(earth, ICRF()),
                       cad_model = CADModel(),
                       drag = nothing,
                       srp = nothing,
+                      transponders = AbstractTransponder[],
                       save_history::Bool = true)
-    Spacecraft(state, time; mass=mass, name=name, history=history, coord_sys=coord_sys,
-               cad_model=cad_model, drag=drag, srp=srp, save_history=save_history)
+    Spacecraft(state, time; mass=mass, name=name, tracking_ids=tracking_ids, history=history, coord_sys=coord_sys,
+               cad_model=cad_model, drag=drag, srp=srp, transponders=transponders,
+               save_history=save_history)
+end
+
+"""
+    Spacecraft(sc::Spacecraft; kwargs...)
+
+A copy of `sc` with the fields given changed, taking the keywords the keyword constructor takes.
+`Spacecraft(truth; state = CartesianState(...))` makes an a priori from the truth a simulation
+flew. The copy starts with an empty history, and has its own transponders and tracking IDs; the
+coordinate system and the geometries, which are immutable or shared by design, are the same.
+
+# Example
+```julia
+guess = Spacecraft(truth; state = CartesianState(to_posvel(truth) .+ [1.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+                   drag = SphericalDrag(c_d = 2.0, drag_area = 4.0))
+```
+"""
+function Spacecraft(sc::Spacecraft; kwargs...)
+    kept = (state = getfield(sc, :state), time = getfield(sc, :time), mass = getfield(sc, :mass),
+            name = getfield(sc, :name), tracking_ids = copy(getfield(sc, :tracking_ids)),
+            coord_sys = getfield(sc, :coord_sys), cad_model = getfield(sc, :cad_model),
+            drag = getfield(sc, :drag), srp = getfield(sc, :srp),
+            transponders = deepcopy(getfield(sc, :transponders)), save_history = getfield(sc, :save_history))
+    return Spacecraft(; merge(kept, values(kwargs))...)
 end
 
 """
@@ -266,12 +402,21 @@ Pretty-print a Spacecraft in a human-readable, multi-line summary.
 """
 function Base.show(io::IO, sc::Spacecraft)
      println(io, "Spacecraft: ", sc.name)
+     isempty(sc.tracking_ids) || println(io, "  Tracking IDs = ", join(sc.tracking_ids, ", "))
      _indent_and_print(io, sc.time, "  ")
      _indent_and_print(io, sc.state, "  ")
      _indent_and_print(io, sc.coord_sys, "  ")
      println(io, "  Total Mass = ", total_mass(sc), " kg")
      sc.drag === nothing ? println(io, "  Drag = none") : _indent_and_print(io, sc.drag, "  ")
      sc.srp  === nothing ? println(io, "  SRP  = none") : _indent_and_print(io, sc.srp,  "  ")
+     if isempty(sc.transponders)
+         println(io, "  Transponders = none")
+     else
+         println(io, "  Transponders:")
+         for tr in sc.transponders
+             _indent_and_print(io, tr, "    ")
+         end
+     end
      println(io, "  Save History = ", sc.save_history)
      _indent_and_print(io, sc.cad_model, "  ")
  end
@@ -295,22 +440,28 @@ end
 Deep copy a spacecraft to ensure no aliasing of inner mutable fields
 """
 function Base.deepcopy_internal(sc::Spacecraft, dict::IdDict)
+    # A spacecraft reached twice in one deepcopy is copied once, as Base does for any object.
+    haskey(dict, sc) && return dict[sc]
     # coord_sys, cad_model and the geometries are shared rather than copied. The geometries and
     # the CAD model are immutable. A coordinate system's origin can be another spacecraft, and
-    # copying it would give the copy a private duplicate of that spacecraft.
+    # copying it would give the copy a private duplicate of that spacecraft. The transponders
+    # are deep-copied: a subtype may be mutable, and a copy must not reach the original's.
     out = Spacecraft(
         state         = Base.deepcopy_internal(getfield(sc, :state), dict),
         time         = Base.deepcopy_internal(getfield(sc, :time), dict),
         mass         = getfield(sc, :mass),
         name         = getfield(sc, :name),
+        tracking_ids = copy(getfield(sc, :tracking_ids)),
         history      = Base.deepcopy_internal(getfield(sc, :history), dict),
         coord_sys    = getfield(sc, :coord_sys),
         cad_model    = getfield(sc, :cad_model),
         drag         = getfield(sc, :drag),
         srp          = getfield(sc, :srp),
+        transponders = Base.deepcopy_internal(getfield(sc, :transponders), dict),
         save_history = getfield(sc, :save_history),
     )
     union!(getfield(out, :notified), getfield(sc, :notified))
+    dict[sc] = out
     return out
 end
 
@@ -436,7 +587,9 @@ in km and km/s, in the spacecraft's current coordinate system.
 The spacecraft keeps its state representation: a spacecraft holding Keplerian
 elements is given the elements of `x`, converted with μ from the coordinate system
 origin. A vector that is not six elements long, or an origin without μ when the
-conversion needs one, raises an `ArgumentError`.
+conversion needs one, raises an `ArgumentError`. So does a state that is not finite in the
+representation the spacecraft keeps, such as a zero speed on a spacecraft holding Keplerian
+elements; the spacecraft is then left unchanged.
 
 # Returns
 `nothing`. The function replaces `sc.state` while preserving the spacecraft's
@@ -472,6 +625,7 @@ function set_posvel!(sc::Spacecraft, x::AbstractVector{<:Real})
     # If orbit state with type Cartesian(), this is fast just return
     if (sc.state isa OrbitState) && (sc.state.statetype == Cartesian())
         # Preserve the spacecraft's numeric type T
+        _require_finite_state(sc, x, Cartesian())
         T = typeof(total_mass(sc))
         sc.state = OrbitState(T.(x), Cartesian())
         return
@@ -482,9 +636,28 @@ function set_posvel!(sc::Spacecraft, x::AbstractVector{<:Real})
     TargetType = state_tag_to_type(sc.state.statetype)
     target_state = applicable(TargetType, cart_state) ? TargetType(cart_state) :
         TargetType(cart_state, _origin_mu(sc, "set_posvel!", Cartesian(), sc.state.statetype))
+    stored = to_vector(target_state)
+    _require_finite_state(sc, stored, sc.state.statetype)
     T = typeof(total_mass(sc))
-    sc.state = OrbitState(T.(to_vector(target_state)), sc.state.statetype)
+    sc.state = OrbitState(T.(stored), sc.state.statetype)
     return
+end
+
+# The check is made on the representation the spacecraft stores, after conversion: a finite Cartesian
+# state can still have no Keplerian elements, and storing the NaN the conversion returns would lose
+# the earlier state.
+function _require_finite_state(sc::Spacecraft, stored::AbstractVector, form)
+    all(isfinite, stored) && return nothing
+    who = sc.name in ("", "unnamed") ? "The spacecraft" : sc.name
+    if form == Cartesian()
+        throw(ArgumentError("$(who): the state is not finite: $(collect(stored)). The spacecraft is unchanged."))
+    end
+    name = nameof(typeof(form))
+    hint = form == Keplerian() ?
+        " A zero position, a zero speed or a purely radial velocity has no Keplerian elements, and a " *
+        "parabolic orbit has an infinite semi-major axis." : ""
+    throw(ArgumentError("$(who) stores $(name) elements, and this state has none: " *
+        "$(collect(stored)).$(hint) The spacecraft is unchanged."))
 end
 
 """
@@ -530,11 +703,13 @@ function Base.promote(sc::Spacecraft{S,TT,CS,T}, ::Type{Tnew}) where {S,TT,CS,T,
         time_promoted,
         mass_promoted,
         sc.name,
+        copy(sc.tracking_ids),
         history_preserved,
         sc.coord_sys,
         sc.cad_model,
         getfield(sc, :drag),
         getfield(sc, :srp),
+        getfield(sc, :transponders),
         getfield(sc, :save_history),
         getfield(sc, :notified),
     )

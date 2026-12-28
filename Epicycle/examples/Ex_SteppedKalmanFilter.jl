@@ -49,7 +49,7 @@ epoch   = Time("2020-03-01T00:00:00.000", TT(), ISOT())
 y_truth = [6878.137, 0.0, 0.0, 0.0, 4.71754, 5.99820]
 truth = Spacecraft(state = CartesianState(copy(y_truth)),
                    time = epoch,
-                   name = "Sat (truth)")
+                   name = "Sat")
 
 #' ## Simulate the tracking data
 #'
@@ -64,9 +64,9 @@ doppler_data(sc) = [TwoWayDoppler(SignalPath(gs, sc, gs);
 
 tracking(sc) = AbstractMeasurement[range_data(sc); doppler_data(sc)]
 
-# Simulate six hours of tracking data
-# TODO - interface cleanup
-records = simulate(tracking(truth), truth, propagator(), 30.0:30.0:21600.0; seed = 42)
+# Simulate a measurement every 30 seconds for six hours
+stop = Time("2020-03-01T06:00:00.000", TT(), ISOT())
+observations = simulate(tracking(truth), propagator(); span = (epoch, stop), dt = 30.0, seed = 42)
 
 #' ## Build the estimation problem
 #'
@@ -76,12 +76,12 @@ records = simulate(tracking(truth), truth, propagator(), 30.0:30.0:21600.0; seed
 guess = y_truth .+ [1.0, -1.0, 0.5, 1e-3, -1e-3, 5e-4]
 sat   = Spacecraft(state = CartesianState(copy(guess)),
                    time = epoch,
-                   name = "Sat (estimate)")
+                   name = "Sat")
 
 # Vary the spacecraft state with its covariance and process noise
 y0 = Vary(state, sat;
           guess = guess,
-          covariance = [1e2, 1e2, 1e2, 1e-2, 1e-2, 1e-2],
+          sigma = [10.0, 10.0, 10.0, 0.1, 0.1, 0.1],
           process_noise = DiagonalSNC([0.0, 0.0, 0.0, 1e-12, 1e-12, 1e-12]))
 
 # Build the estimation problem
@@ -92,46 +92,39 @@ problem = ODProblem(spacecraft = sat,
 
 #' ## Open the filter
 #'
-#' `build_od_closures` returns the pieces `solve!` would have used: the dynamics, the measurement
-#' model, the observation times and data, and the measurement covariance for each observation.
-#'
-#' The filter starts at the spacecraft epoch rather than at the first observation, because
-#' observation times are seconds from that epoch and the a priori state belongs to it. Starting at
-#' the first observation hands the filter a state that is already hours out of date, and the
-#' covariance converges anyway, so the residuals are what show it and the sigma is not.
+#' `FilterState` is the filter `solve!` runs with `EKF`, opened for stepping. It starts
+#' at the spacecraft epoch from the a priori state and the covariance on the `Vary`, because that is
+#' the epoch the prior belongs to. Starting at the first observation would hand the filter a state
+#' that is already out of date, and the covariance converges anyway, so the residuals are what
+#' show it and the sigma is not.
 
-# Extract the dynamics, measurements, times, data, and measurement covariances
-dyn, meas, obs_times, obs_data, R_per_obs = build_od_closures(records, problem)
-
-# Initialize the filter at the spacecraft epoch
-ekf = init_ekf([y0], dyn, meas;
-               model = problem,
-               R = R_per_obs[1],
-               t0 = 0.0)
+# Open the filter at the spacecraft epoch
+kf = FilterState(problem)
 
 #' ## Step through the observations
 #'
-#' Each pass propagates to the observation time, then updates on the observation. The estimate, its
-#' covariance and the residual that just arrived are all readable inside the loop.
+#' Each step propagates to the observation's time, then updates on it. The estimate, its covariance and
+#' the residual that just arrived are all readable inside the loop. The observations go in time order,
+#' which a tracking file does not promise, so sort them first.
 
-# Process each observation and record the postfit residual and position sigma
-n_obs = length(obs_times)
+# Process each observation and keep its postfit residual and the position sigma after it
+observations = sort(observations; by = r -> r.epoch - epoch)
+n_obs = length(observations)
 postfit = Vector{Float64}(undef, n_obs)
 sigma_position = Vector{Float64}(undef, n_obs)
 
 for k in 1:n_obs
-    time_update!(ekf, obs_times[k])
-    info = measurement_update!(ekf, obs_data[k]; R = R_per_obs[k])
+    info = step!(kf, observations[k])
 
-    postfit[k] = info.postfit[1]
-    sigma_position[k] = sqrt(diag(current_covariance(ekf))[1])
+    postfit[k] = info.postfit
+    sigma_position[k] = kf.sigma[1]
 end
 
 #' ## Report the residuals
 #'
 
 # Separate the range and Doppler residuals
-is_range = [r.measurement_type === :RANGE for r in records]
+is_range = [r isa TwoWayRangeObservation for r in observations]
 range_post = postfit[is_range]
 doppler_post = postfit[.!is_range]
 
@@ -139,7 +132,7 @@ doppler_post = postfit[.!is_range]
 settled(v) = (tail = v[(2 * length(v) ÷ 3 + 1):end]; sqrt(sum(abs2, tail) / length(tail)))
 
 # Report the residuals against the noise each measurement was simulated with
-println("records             : ", length(records))
+println("observations        : ", length(observations))
 println("postfit RMS, range  : ", round(settled(range_post) * 1e3, digits = 2),
         " m    (noise 15 m)")
 println("postfit RMS, Doppler: ", round(settled(doppler_post) * 1e6, digits = 2),
@@ -149,10 +142,10 @@ println("final sigma, position: ", round(sigma_position[end] * 1e3, digits = 2),
 #' ## Plot the Residuals
 #'
 #' The loop above recorded a postfit residual and a position sigma at each observation, so both
-#' plot against the same `obs_times`.
+#' plot against the same times.
 
 # Split the residuals and their times by measurement type
-hours   = obs_times ./ 3600
+hours   = [r.epoch - epoch for r in observations] .* 24    # a time difference is in days
 t_rng   = hours[is_range]
 t_dop   = hours[.!is_range]
 

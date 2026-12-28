@@ -11,6 +11,12 @@
 # propagation package instead of the solver.
 
 
+# An integration that stopped short has no state at the times asked for.
+function _check_reached(sol, who)
+    SciMLBase.successful_retcode(sol) && return sol
+    error("$who: the integration stopped at t = $(sol.t[end]) and did not reach the end ($(sol.retcode))")
+end
+
 # Single-phase augmented RHS: Y = [y; vec(Φ_y)]
 function _augmented_rhs!(dY, Y, ctx, t)
     n   = ctx.n
@@ -78,6 +84,7 @@ function propagate_with_stm(f, dfdy,
     prob = ODEProblem(_augmented_rhs!, Y0, (Float64(t0), Float64(t1)), ctx)
     sol  = solve(prob, solver; reltol = reltol, abstol = abstol,
                  save_everystep = false, save_start = false)
+    _check_reached(sol, "propagate_with_stm")
 
     Yf = sol.u[end]
     return Yf[1:n], reshape(Yf[n+1:n+n*n], n, n)
@@ -117,6 +124,7 @@ function propagate_with_stm_to_times(f, dfdy,
 
     t0f  = Float64(t0)
     tsf  = collect(Float64.(ts))
+    isempty(tsf) && return Vector{Float64}[], Matrix{Float64}[]
     # The solve runs forward from t0, so an earlier sample would be read off the
     # interpolant outside its span, which extrapolates rather than failing.
     all(>=(t0f), tsf) || throw(ArgumentError(
@@ -126,6 +134,7 @@ function propagate_with_stm_to_times(f, dfdy,
 
     prob = ODEProblem(_augmented_rhs!, Y0, (t0f, tend), ctx)
     sol  = solve(prob, solver; reltol = reltol, abstol = abstol)
+    _check_reached(sol, "propagate_with_stm_to_times")
 
     ys = Vector{Vector{Float64}}(undef, length(tsf))
     Φs = Vector{Matrix{Float64}}(undef, length(tsf))
@@ -221,6 +230,7 @@ function propagate_with_sensitivities_to_times(f, dfdy, dfdp,
 
     t0f = Float64(t0)
     tsf = collect(Float64.(ts))
+    isempty(tsf) && return Vector{Float64}[], Matrix{Float64}[], Matrix{Float64}[]
     # The solve runs forward from t0, so an earlier sample would be read off the interpolant
     # outside its span, which extrapolates rather than failing.
     all(>=(t0f), tsf) || throw(ArgumentError(
@@ -231,6 +241,7 @@ function propagate_with_sensitivities_to_times(f, dfdy, dfdp,
     ctx  = (f = f, A_of = dfdy, B_of = dfdp, n = n, n_p = n_p, u = u, p = p, model = model)
     prob = ODEProblem(_augmented_rhs_sens!, Y0, (t0f, tend), ctx)
     sol  = solve(prob, solver; reltol = reltol, abstol = abstol)
+    _check_reached(sol, "propagate_with_sensitivities_to_times")
 
     ys  = Vector{Vector{Float64}}(undef, length(tsf))
     Φys = Vector{Matrix{Float64}}(undef, length(tsf))

@@ -4,11 +4,10 @@
 # =============================================================================
 # Quantity readers, and `Calc`.
 #
-# The load-bearing test is the first one: **the new readers agree with the
-# shipped `OrbitCalc` stack**. Everything else in the refactor depends on being
-# able to switch call sites one at a time, and that is only safe if both paths
-# give the same number. When `AbstractCalc` is finally deleted this testset
-# goes with it, having done its job.
+# The first test checks the readers against AstroStates: each element is the
+# matching field of the state converted directly, and each Cartesian quantity
+# comes from the stored vector. The readers are plumbing over AstroStates, so
+# this checks the plumbing, not the conversions, which AstroStates tests.
 #
 # The rest covers what `Calc` is for — a zero-arg callable that keeps its parts,
 # so a history walk can re-apply it to each recorded sample.
@@ -22,27 +21,30 @@ using AstroEpochs
 using AstroFrames
 using AstroUniverse
 using LinearAlgebra
-using EpicycleBase: label, is_cyclic, cycle, is_settable
+using EpicycleBase: label, cycle, is_settable
 
 const _EPOCH = Time(2458849.5, 0.0, TDB(), JD())
 
 _subject() = Spacecraft(CartesianState([7000.0, 1000.0, 2000.0, 1.5, 6.5, 1.0]), _EPOCH;
                         coord_sys = CoordinateSystem(earth, ICRF()))
 
-@testset "the new readers agree with the OrbitCalc stack" begin
-    # Both must give the same answer for the whole refactor to proceed one call
-    # site at a time. Delete this testset with AbstractCalc.
+@testset "the readers agree with AstroStates and with the stored vector" begin
     sat = _subject()
-    for (reader, tag) in ((semi_major_axis, SMA()), (eccentricity, Ecc()),
-                          (inclination, Inc()),     (raan, RAAN()),
-                          (true_anomaly, TA()),     (position_magnitude, PosMag()),
-                          (velocity_magnitude, VelMag()))
-        @test reader(sat) ≈ get_calc(OrbitCalc(sat, tag)) rtol = 1e-12
+    x   = [7000.0, 1000.0, 2000.0, 1.5, 6.5, 1.0]
+    kep = KeplerianState(CartesianState(x), earth.mu)
+    for (reader, field) in ((semi_major_axis, :sma), (eccentricity, :ecc),
+                            (inclination, :inc),     (raan, :raan),
+                            (argument_of_periapsis, :aop), (true_anomaly, :ta))
+        @test reader(sat) ≈ getfield(kep, field) rtol = 1e-12
     end
 
-    @test position_vector(sat) ≈ get_calc(OrbitCalc(sat, PositionVector())) rtol = 1e-12
-    @test position_x(sat)      ≈ get_calc(OrbitCalc(sat, PosX()))           rtol = 1e-12
-    @test position_z(sat)      ≈ get_calc(OrbitCalc(sat, PosZ()))           rtol = 1e-12
+    @test position_vector(sat)    == x[1:3]
+    @test velocity_vector(sat)    == x[4:6]
+    @test position_x(sat)         == x[1]
+    @test position_y(sat)         == x[2]
+    @test position_z(sat)         == x[3]
+    @test position_magnitude(sat) ≈ sqrt(7000.0^2 + 1000.0^2 + 2000.0^2) rtol = 1e-15
+    @test velocity_magnitude(sat) ≈ sqrt(1.5^2 + 6.5^2 + 1.0^2)          rtol = 1e-15
 end
 
 @testset "omitting the frame uses the subject's own" begin
@@ -124,9 +126,9 @@ end
     ec  = CoordinateSystem(earth, MJ2000Ec())
 
     @test label(Calc(raan, sat, ec))     == label(raan)
-    @test is_cyclic(Calc(raan, sat, ec)) == true
     @test cycle(Calc(raan, sat, ec))     ≈ 2π
-    @test is_cyclic(Calc(semi_major_axis, sat)) == false
+    @test cycle(Calc(semi_major_axis, sat)) === nothing
+    @test cycle(inclination) === nothing      # 0 to π, with no jump
 
     # It names itself, which is what a report needs.
     @test occursin("RAAN", sprint(show, Calc(raan, sat, ec)))
@@ -154,15 +156,13 @@ end
     sat = _subject()
     eq  = CoordinateSystem(earth, MJ2000Eq())
 
-    # Agrees with the shipped tag, and with the dot product it claims to be.
-    @test position_dot_velocity(sat) ≈ get_calc(OrbitCalc(sat, PosDotVel())) rtol = 1e-12
+    # The dot product it claims to be, in its own frame and another.
     @test position_dot_velocity(sat) ≈ dot(position_vector(sat), velocity_vector(sat)) rtol = 1e-12
     @test position_dot_velocity(sat, eq) ≈ dot(position_vector(sat, eq),
                                                velocity_vector(sat, eq)) rtol = 1e-12
 
-    # It does not wrap, which is the reason it exists: it is the stopping
-    # condition for periapsis and apoapsis now that angles are off the table.
-    @test is_cyclic(position_dot_velocity) == false
+    # It does not wrap, so it is the plain stopping condition for periapsis and apoapsis.
+    @test cycle(position_dot_velocity) === nothing
     @test label(position_dot_velocity) != "quantity"
 
     # Zero exactly at an apsis, and it changes sign across one. A circular

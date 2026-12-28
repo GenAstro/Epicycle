@@ -17,7 +17,8 @@ using Test
 using LinearAlgebra
 using AstroProp
 using AstroModels, AstroStates, AstroEpochs
-using AstroUniverse: earth, sun
+using AstroUniverse: AstroUniverse, earth, sun
+using EpicycleBase: ModelVariable
 using StaticArrays: SVector
 
 @testset "Force partials: HarmonicGravity state Jacobian" begin
@@ -125,4 +126,126 @@ end
     eval_jacobian!(r2, fm, y, sc, t)
     @test acc ≈ acc0 rtol = 1e-14
     @test r1.partial_y ≈ r2.partial_y rtol = 1e-14
+end
+
+# A field that changes by the second, so that the epoch it is given shows in the result. The
+# truth is its own formula at TT seconds past J2000.
+struct _FastField <: AstroProp.AbstractGeopotential end
+AstroProp.max_degree(::_FastField) = 0
+AstroProp.max_order(::_FastField) = 0
+AstroProp.geopotential_data(::_FastField, body, degree, order) = nothing
+_fast_mu(tsec) = 3.986004415e14 * (1 + 1e-3 * sin(tsec / 100))
+AstroProp.geopotential_accel(::_FastField, data, r, tsec, degree, order) = -_fast_mu(tsec) * r / norm(r)^3
+
+@testset "a field is evaluated at TT with and without its Jacobian" begin
+    t = Time("2020-10-20T12:00:00", UTC(), ISOT())
+    y = [6878.137, 120.0, 300.0, 0.0, 7.7, 0.3]
+    sc = Spacecraft(; state = CartesianState(y), time = t)
+    f = HarmonicGravity(earth; degree = 0, order = 0, model = _FastField())
+    tsec = (t.tt - Time("2000-01-01T12:00:00", TT(), ISOT())) * 86400
+    r = y[1:3]; μ = _fast_mu(tsec) / 1e9
+    truth  = -μ * r / norm(r)^3
+    ∂truth = μ * (3 * r * r' / norm(r)^5 - I / norm(r)^3)
+
+    plain = zeros(6); accel_eval!(f, t, y, plain, sc, nothing)
+    both = zeros(6); A = zeros(6, 6); AstroProp.accel_and_jac!(both, A, f, t, y, sc, nothing)
+    alone = zeros(6, 6); AstroProp.state_jac!(alone, f, t, y, sc)
+    @test plain[4:6] ≈ truth rtol = 1e-9
+    @test both[4:6] ≈ plain[4:6] rtol = 1e-14
+    @test A[4:6, 1:3] ≈ ∂truth rtol = 1e-9
+    @test alone[4:6, 1:3] ≈ A[4:6, 1:3] rtol = 1e-14
+end
+
+# An atmosphere that does not turn, so that a spacecraft at rest has exactly no airspeed.
+struct _StillAxes <: AstroUniverse.AbstractOrientationModel end
+AstroProp.body_fixed_rotation(::_StillAxes, ::Integer, ::Time) = Matrix(1.0I, 6, 6)
+
+@testset "drag partials with no airspeed are zero" begin
+    t = Time("2020-10-20T12:00:00", UTC(), ISOT())
+    drag = AtmosphericDrag(earth; model = Exponential())
+    still = AtmosphericDrag(drag.central_body, drag.model, _StillAxes(), drag.dependencies, drag.num_funs)
+    partials(v) = (y = [6578.137, 120.0, 300.0, v, 0.0, 0.0];
+        sc = Spacecraft(; state = CartesianState([6578.137, 0, 0, 0, 7.7, 0.0]), time = t, mass = 1000.0,
+                        drag = SphericalDrag(c_d = 2.2, drag_area = 10.0));
+        acc = zeros(6); A = zeros(6, 6); AstroProp.accel_and_jac!(acc, A, still, t, y, sc, nothing);
+        (acc[4:6], A[4:6, :]))
+    acc, A = partials(0.0)
+    @test iszero(acc) && iszero(A)
+    # And it is the limit: the partials fall with the airspeed.
+    @test norm(partials(1e-9)[2]) ≈ 1e-3 * norm(partials(1e-6)[2]) rtol = 1e-6
+end
+
+# Density models that take plain numbers only, as a wrapped table does, so ForwardDiff cannot pass
+# through them and the gradient is by differences. Truth: the exponential's own derivative, -ρ r̂ / H.
+struct _PlainDensity <: AbstractDensityModel end
+AstroProp.density(::_PlainDensity, jd, r::AbstractVector{Float64}, body_axes) = 1e-11 * exp(-(norm(r) - 6578.137) / 50.0)
+struct _FailingDensity <: AbstractDensityModel end
+AstroProp.density(::_FailingDensity, jd, r, body_axes) = error("no table for this date")
+
+@testset "the gradient of a density model that ForwardDiff cannot pass through" begin
+    t = Time("2020-10-20T12:00:00", UTC(), ISOT())
+    R = Matrix(1.0I, 3, 3)
+    for r in (SVector(6578.137, 120.0, 300.0), SVector(-3000.0, 4500.0, 3600.0), SVector(0.0, 0.0, 6700.0))
+        ρ, ∇ρ = density_gradient(_PlainDensity(), t.utc.jd, r, R)
+        @test ρ == AstroProp.density(_PlainDensity(), t.utc.jd, r, R)
+        @test norm(∇ρ + ρ * r / norm(r) / 50.0) < 1e-8 * norm(∇ρ)
+    end
+    # An error of the model's own is not taken for that, and reaches the user.
+    @test_throws "no table for this date" density_gradient(_FailingDensity(), t.utc.jd, SVector(6578.137, 0.0, 0.0), R)
+end
+
+# A force of the user's own with a vector parameter and no partial, so the partial is by differences.
+# The acceleration is cubic in the parameter: aᵢ = cᵢ³ + c₁c₂, with a derivative known exactly.
+mutable struct _VectorForce <: AstroProp.OrbitODE
+    c::Vector{Float64}
+end
+struct _Coefficients <: AstroProp.AbstractVarTag end
+AstroProp.get_field(f::_VectorForce, ::_Coefficients) = f.c
+AstroProp.set_field!(f::_VectorForce, ::_Coefficients, v) = (f.c = v; nothing)
+function AstroProp.accel_eval!(f::_VectorForce, t::Time, y::AbstractVector, dy::AbstractVector, ::Spacecraft,
+                               params; jac::Dict = Dict())
+    dy[1:3] .= y[4:6]
+    dy[4:6] .+= f.c .^ 3 .+ f.c[1] * f.c[2]
+    return dy
+end
+
+@testset "a vector parameter's partial has a column for each component" begin
+    t = Time("2020-10-20T12:00:00", UTC(), ISOT())
+    y = [6878.137, 0.0, 0.0, 0.0, 7.6, 0.0]
+    sc = Spacecraft(; state = CartesianState(y), time = t)
+    c = [0.5, -2.0, 3.0]
+    f, other = _VectorForce(copy(c)), _VectorForce([1.0, 1.0, 1.0])
+    v = ModelVariable(f, _Coefficients())
+    B = eval_jacobian(JacobianConfig(partial_p = [v]), ForceModel(PointMassGravity(earth), f, other), y, sc, t).partial_p[v]
+    truth = zeros(6, 3)
+    truth[4:6, :] = Diagonal(3 .* c .^ 2)
+    truth[4:6, 1] .+= c[2]
+    truth[4:6, 2] .+= c[1]
+    @test size(B) == (6, 3)
+    @test all(isapprox(B[:, j], truth[:, j]; rtol = 1e-8, atol = 1e-8) for j in 1:3)
+    @test f.c == c && other.c == [1.0, 1.0, 1.0]              # put back
+end
+
+# Beyond the tip of the Earth's shadow the Earth fits inside the Sun's disk. The light lost is the
+# ratio of the two disks' areas, from their apparent radii, wherever the Earth sits on the Sun.
+@testset "sunlight when the Earth is inside the Sun's disk" begin
+    t = Time("2020-10-20T12:00:00", UTC(), ISOT())
+    rs = AstroProp.force_position(nothing, earth, sun, t); ŝ = rs / norm(rs)
+    n̂ = normalize(cross(ŝ, SVector(0.0, 0.0, 1.0)))
+    craft(y) = Spacecraft(; state = CartesianState(y), time = t, mass = 1000.0, srp = SphericalSRP(c_r = 1.8, srp_area = 10.0))
+    f, sunlit = SolarRadiationPressure(earth), SolarRadiationPressure(sun)
+    for d in (1.6e6, 3.0e6), off in (0.0, 1e-4)                # km behind the Earth; rad off the line
+        r = d * (-cos(off) * ŝ + sin(off) * n̂)
+        a = asin(sun.equatorial_radius / norm(r - rs)); b = asin(earth.equatorial_radius / d)
+        @test off + b < a                                      # the Earth is inside the disk
+        y = [r; 0.0; 1.0; 0.0]
+        dy = zeros(6); accel_eval!(f, t, y, dy, craft(y), nothing)
+        # The same push in full sunlight, from the force about the Sun, which has no shadow.
+        ys = [r - rs; 0.0; 1.0; 0.0]
+        full = zeros(6); accel_eval!(sunlit, t, ys, full, craft(ys), nothing)
+        @test dy[4:6] ≈ full[4:6] * (1 - (b / a)^2) rtol = 1e-12
+        A = zeros(6, 6); AstroProp.state_jac!(A, f, t, y, craft(y))
+        B = zeros(6, 6); AstroProp._state_jac_ad!(B, f, t, y, craft(y))
+        @test A[4:6, 1:3] ≈ B[4:6, 1:3] rtol = 1e-12
+    end
 end

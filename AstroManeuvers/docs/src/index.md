@@ -8,9 +8,8 @@ The AstroManeuvers module provides utilities and functions for orbital maneuver 
 
 ## Installation
 
-Versions through 0.2.0 are in Julia's General registry. From the next version AstroManeuvers is
-released under the Gen Astro Source Available License, which General does not carry, so later
-versions come from the Gen Astro registry. Add both registries once, then install as usual:
+AstroManeuvers is in the Gen Astro registry and its dependencies are in Julia's General registry. Add both
+registries once, then install as usual:
 
 ```julia
 using Pkg
@@ -18,10 +17,8 @@ pkg"registry add General https://github.com/GenAstro/GenAstroRegistry.git"
 pkg"add AstroManeuvers"
 ```
 
-General is named in that command for two reasons: the dependencies live there, and Julia
-installs it by itself only while no registry is present at all, so adding the Gen Astro
-registry alone would leave it out. Installing without the Gen Astro registry resolves to 0.2.0,
-the last version General carries, and reports nothing about the newer ones.
+Versions through 0.2.0 are also in General. Without the Gen Astro registry, `pkg"add AstroManeuvers"`
+installs 0.2.0 and not the latest version.
 
 ## Quick Start
 

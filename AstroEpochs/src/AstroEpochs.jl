@@ -35,6 +35,7 @@ export Time
 export TAI, TT, TDB, UTC, TCB, TCG
 export JD, MJD, ISOT
 export refresh_leap_seconds!
+export times
 export isot, tai_minus_utc, tdb_minus_tt
 
 import Base: +,-
@@ -876,6 +877,31 @@ precision. Times in different scales compare unequal; convert one first.
 function Base.:(==)(a::Time, b::Time)
     _scale_of(a) === _scale_of(b) || return false
     return getfield(a, :_jd1) == getfield(b, :_jd1) && getfield(a, :_jd2) == getfield(b, :_jd2)
+end
+
+"""
+    times(start::Time, stop::Time; every::Real) -> Vector{Time}
+
+Times `every` days apart from `start`, ending at `stop`: `start`, `start + every`, and so on, then
+`stop`, so the last step is shorter when the span is not a whole number of them. A remainder under
+a microsecond is dropped. Each time is `start` plus a whole multiple of `every`, so they do not
+drift. These are the boundaries a quantity held constant over intervals of time takes.
+
+# Example
+```julia
+start = Time("2026-01-01T00:00:00", TT(), ISOT())
+stop  = Time("2026-01-03T12:00:00", TT(), ISOT())
+[t.isot for t in times(start, stop; every = 1)]
+# ["2026-01-01T00:00:00.000", "2026-01-02T00:00:00.000", "2026-01-03T00:00:00.000", "2026-01-03T12:00:00.000"]
+```
+"""
+function times(start::Time, stop::Time; every::Real)
+    span = stop - start
+    every > 0 || throw(ArgumentError("times: every is a length in days, more than zero; got $every"))
+    span > 0 || throw(ArgumentError("times: stop $(stop.isot) is not after start $(start.isot)"))
+    tiny = 1e-6 / 86400
+    n = max(ceil(Int, (span - tiny) / every), 1)          # steps, the last ending at stop
+    return [[start + k * every for k in 0:n-1]; stop]
 end
 
 # Equal times hash alike, across numeric types. Adding zero turns -0.0, which equals 0.0 but hashes

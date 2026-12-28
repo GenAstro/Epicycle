@@ -20,6 +20,23 @@ const _DOY = r"^([0-9]{4})-([0-9]{3})T([0-9]{2}):([0-9]{2}):([0-9]{2}(?:\.[0-9]+
 _is_leap_year(y) = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
 _days_in(y, m) = m == 2 ? (_is_leap_year(y) ? 29 : 28) : (m in (4, 6, 9, 11) ? 30 : 31)
 
+# Seconds from a to b, measured in a's time scale; b may be in another. Elapsed TDB and elapsed UTC
+# differ by about 1 µs an hour, so a file's epochs and the times compared with them are measured one
+# way. UTC is measured through TAI, which has no leap seconds, as AstroModels measures a history.
+_seconds(a::Time, b::Time) =
+    a.scale === UTC() ? (b.tai - a.tai) * 86400.0 : (Time(b, a.scale) - a) * 86400.0
+
+# The epoch `seconds` after `t`, as `_seconds` measures them, in t's scale.
+function _seconds_after(t::Time, seconds::Real)
+    t.scale === UTC() || return Time(t.jd1, t.jd2 + seconds / 86400, t.scale, JD())
+    tai = t.tai
+    return Time(Time(tai.jd1, tai.jd2 + seconds / 86400, TAI(), JD()), UTC())
+end
+
+# Epochs this close are the same epoch: files store them to finite precision (SPK to about 0.1 µs).
+# AstroModels' state_at takes the same 1 µs at a segment's ends.
+const _EDGE = 1e-6                                                     # s
+
 """
     _parse_epoch(text, system) -> (time, notes, problem)
 

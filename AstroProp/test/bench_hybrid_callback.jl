@@ -28,7 +28,7 @@
 
 using AstroProp
 using AstroModels, AstroStates, AstroEpochs
-using AstroCallbacks: MeanSMA, OrbitCalc, get_calc
+using AstroCallbacks: mean_long_sma
 using AstroUniverse: earth
 using OrdinaryDiffEqVerner: Vern9
 using SciMLBase: ContinuousCallback, DiscreteCallback, terminate!
@@ -45,17 +45,17 @@ function AstroProp._build_callback(cond::AstroProp.StopAt, dynsys)
     var     = cond.var
     target  = cond.target
     dir     = cond.direction
-    calc    = AstroProp.make_calc(subject, var)
+    calc    = var
 
     g_prev = Ref(NaN)     # value of (calc - target) at previous accepted step
     t_prev = Ref(NaN)     # elapsed integration time at that step
 
     # g(u,t) = calc_value - target. Mutates subject as a side effect (unavoidable
-    # given the get_calc(calc) contract; only touches subject.state).
+    # given the calc() contract; only touches subject.state).
     start = AstroProp._start_epoch(dynsys.forces, dynsys.spacecraft[1])
     function g_at(u, t)
         AstroProp._subject_update_from_u!(subject, dynsys, u, start, t)
-        return get_calc(calc) - target
+        return calc() - target
     end
 
     # Per-step: 1 direct u eval, no interpolant.
@@ -130,7 +130,7 @@ function run_once(sat, prop)
     _ROOT_T[]     = NaN
     _ROOT_U[]     = zeros(6)
     _ROOT_ITERS[] = 0
-    return propagate!(prop, sat, StopAt(sat, MeanSMA(), MEAN_SMA_TARGET; direction=-1))
+    return propagate!(prop, sat, StopAt(mean_long_sma, sat; equals = MEAN_SMA_TARGET, direction=-1))
 end
 
 # ── Warmup + reference run ───────────────────────────────────────────────────
@@ -144,15 +144,15 @@ println("  Root t (interpolated):", round(_ROOT_T[]   / 86400.0; digits=6), " da
 println("  Overshoot:            ", round(overshoot_s; digits=6), " s of orbit time")
 println("  Bisection iterations: ", _ROOT_ITERS[])
 
-# Verify root state gives MeanSMA ≈ target
+# Verify root state gives mean SMA ≈ target
 sat_v = make_sat()
 AstroModels.set_posvel!(sat_v, _ROOT_U[])
-sma_at_root = get_calc(OrbitCalc(sat_v, MeanSMA()))
-println("  MeanSMA at root_u:    ", round(sma_at_root; digits=6), " km  (target = $MEAN_SMA_TARGET)")
+sma_at_root = mean_long_sma(sat_v)
+println("  mean SMA at root_u:   ", round(sma_at_root; digits=6), " km  (target = $MEAN_SMA_TARGET)")
 println("  Residual:             ", round(sma_at_root - MEAN_SMA_TARGET; digits=8), " km")
 
 # ── Benchmark ────────────────────────────────────────────────────────────────
-println("\nBenchmarking propagate! (hybrid) to MeanSMA = $(MEAN_SMA_TARGET) km ...")
+println("\nBenchmarking propagate! (hybrid) to a mean SMA of $(MEAN_SMA_TARGET) km ...")
 b = @benchmark run_once(sat, prop) setup=(sat = make_sat(); prop = make_prop()) evals=1 samples=5 seconds=600
 
 show(stdout, MIME"text/plain"(), b)

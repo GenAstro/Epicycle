@@ -214,6 +214,10 @@ built.
 Tides take the field's reference radius, tide system and spin axis, so they need only what
 describes the tide itself; see `SolidTides`.
 
+The field uses the gravitational parameter that comes with its coefficients, not `body.mu`. Changing
+`body.mu` does not change the field, and the field's sensitivity to `ModelVariable(body, Mu())` is
+zero.
+
 The gravity field is read once, at construction. Don't also add `PointMassGravity` for the same body
 — that counts the central gravity twice, and `ForceModel` will stop you.
 
@@ -298,7 +302,7 @@ function _state_jac_ctx!(out::AbstractMatrix, force::HarmonicGravity, t::Time, y
                          sc::Spacecraft, params)
     R, _ = _rotation_blocks(force_rotation(params, force.orientation, force.central_body.naifid, t))
     r = SVector{3}(y[1], y[2], y[3])
-    tsec = (force_epoch(params, t).utc - _JD_J2000) * 86400.0
+    tsec = (force_epoch(params, t).tt - _JD_J2000) * 86400.0
     G = geopotential_gradient(force.model, force.data, R * r .* 1.0e3, tsec, force.degree, force.order)
     G_icrf = R' * G * R
     if force.tides !== nothing
@@ -316,7 +320,7 @@ function accel_and_jac!(acc::AbstractVector, jac::AbstractMatrix, force::Harmoni
     R, _ = _rotation_blocks(force_rotation(params, force.orientation, force.central_body.naifid, t))
     r = SVector{3}(y[1], y[2], y[3])
     r_fixed = R * r .* 1.0e3
-    tsec = (force_epoch(params, t).utc - _JD_J2000) * 86400.0
+    tsec = (force_epoch(params, t).tt - _JD_J2000) * 86400.0
     g, G = geopotential_accel_gradient(force.model, force.data, r_fixed, tsec, force.degree, force.order)
     a_icrf = R' * (g ./ 1.0e3)
     G_icrf = R' * G * R
@@ -340,3 +344,6 @@ end
     end
     return out
 end
+
+# Gravity does not depend on the spacecraft's mass.
+param_jac!(::AbstractVector, ::HarmonicGravity, ::Mass, ::Time, ::AbstractVector, ::Spacecraft) = nothing

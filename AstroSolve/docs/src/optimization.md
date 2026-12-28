@@ -169,8 +169,11 @@ of placing every event in one linear sequence.
 
 ## Solve and Check the Sequence
 
-`Optimize` configures the nonlinear solve. Event-sequence problems use finite-difference
-derivatives because their propagation and maneuver actions do not provide declared partials.
+`Optimize` configures the nonlinear solve. Event-sequence problems always use finite-difference
+derivatives of the whole sequence. Analytic derivatives would have to be chained through every
+event (propagation, maneuvers, epoch and duration changes), as estimation does with the state
+transition matrix but for an arbitrary graph, so a declared `@partial` or `output_partial` has no
+effect here.
 
 ```julia
 result = solve!(seq; method = Optimize(

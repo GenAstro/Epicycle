@@ -27,8 +27,18 @@ HermiteSimpson
 ODProblem
 simulate
 Batch
-Sequential
+EKF
 check_partials
+```
+
+## Public, not exported
+
+These are referred to by the docstrings above. Call them as `AstroSolve.NLPOptions`.
+
+```@docs
+AstroSolve.AbstractRole
+AstroSolve.NLPOptions
+AstroSolve.JacobianPattern
 ```
 
 ## All exported names
@@ -37,13 +47,16 @@ check_partials
 ```
 
 ```@autodocs
-Modules = [AstroSolve, AstroSolve.Measurements, AstroSolve.TrackingDataIO,
-           AstroSolve.ProcessNoiseModels, AstroSolve.BatchLeastSquares,
-           AstroSolve.ExtendedKalmanFilter]
+Modules = [AstroSolve, AstroSolve.TrackingDataIO, AstroSolve.ProcessNoiseModels]
 Order   = [:type, :function, :macro, :constant]
 Public  = true
 Private = false
 Filter  = t -> !(t in (Vary, Constraint, Objective, Link, continuity, Sequence, solve!,
                        Optimize, solver_monitor!, target!, Event, CollocationPhase, HermiteSimpson,
-                       ODProblem, simulate, Batch, Sequential, check_partials))
+                       ODProblem, simulate, Batch, EKF, check_partials,
+                       # on the tracking-data page
+                       TDMFile, CCSDS_KVN, read_records, write_records, TDMHeader,
+                       TDMSegmentMeta,
+                       AbstractObservation, TwoWayRange, TwoWayRangeObservation, TwoWayDoppler,
+                       TwoWayDopplerObservation, observe, Bias, TimeBias, Geometric))
 ```

@@ -186,7 +186,22 @@ function accel_eval!(force::AtmosphericDrag, t::Time, x̄::AbstractVector, x̄̇
     dfac  = -0.5 * BC * ρ * norm(v_app) * 1.0e3               # → km/s²
     x̄̇[1] = x̄[4]; x̄̇[2] = x̄[5]; x̄̇[3] = x̄[6]
     x̄̇[4] = dfac * v_app[1]; x̄̇[5] = dfac * v_app[2]; x̄̇[6] = dfac * v_app[3]
+    _check_orbiting(force, r, abs(dfac) * norm(v_app), sc, t)
     return x̄̇
+end
+
+# Drag as strong as the central body's gravity: the spacecraft is no longer orbiting but falling
+# through the atmosphere at its terminal speed. A cannonball drag force does not model that flight,
+# and an integrator follows it only by ever shorter steps, so it is an error where it happens: an
+# orbit determination iteration whose estimate has put the orbit into the atmosphere ends here.
+function _check_orbiting(force::AtmosphericDrag, r, a_drag, sc::Spacecraft, t::Time)
+    value(x) = ForwardDiff.value(x)
+    g = force.central_body.mu / value(sum(abs2, r))                          # km/s²
+    value(a_drag) < g && return nothing
+    up = value(norm(r)) - force.central_body.equatorial_radius
+    error("$(sc.name)'s drag, $(round(value(a_drag) * 1e3, sigdigits = 3)) m/s², has reached $(force.central_body.name)'s " *
+          "gravity at $(t.isot) $(string(nameof(typeof(t.scale)))), $(round(up, digits = 1)) km above its equator: " *
+          "the spacecraft has left its orbit and is falling through the atmosphere, which the drag force does not model")
 end
 
 # The state Jacobian. With w = Rᵀ(R v + Ṙ r) = v + Ω r, Ω = RᵀṘ, and k = 10³·Cd·A/m, the
@@ -206,6 +221,11 @@ function _state_jac_ctx!(out::AbstractMatrix, force::AtmosphericDrag, t::Time, y
     _add_drag_blocks!(out, ∂a∂r, ∂a∂v)
     return nothing
 end
+
+param_jac!(out::AbstractVector, force::AtmosphericDrag, tag::Mass, t::Time, y::AbstractVector, sc::Spacecraft) =
+    _param_jac_ctx!(out, force, tag, t, y, sc, nothing)
+_param_jac_ctx!(out::AbstractVector, force::AtmosphericDrag, ::Mass, t, y, sc, params) =
+    _inverse_mass_partial!(out, force, t, y, sc, params)
 
 # The acceleration and the Jacobian together: the density's value and gradient come from one
 # evaluation (density_gradient), and the acceleration is formed from that value as accel_eval!
@@ -235,8 +255,10 @@ function _drag_partials(force::AtmosphericDrag, t::Time, y::AbstractVector, sc::
     ρ, ∇ρ = density_gradient(force.model, jd, r, R)
     BC = geom.c_d * geom.drag_area / total_mass(sc)
     a  = (-0.5 * BC * ρ * wn * 1.0e3) * w
+    _check_orbiting(force, r, norm(a), sc, t)
     k  = BC * 1.0e3
-    P  = wn * SMatrix{3,3,Float64}(I) + (w * w') / wn         # ∂(|w| w)/∂w
+    # ∂(|w| w)/∂w, whose limit with no airspeed is zero.
+    P  = iszero(wn) ? zero(SMatrix{3,3,Float64}) : wn * SMatrix{3,3,Float64}(I) + (w * w') / wn
     ∂a∂v = -0.5 * k * ρ * P
     ∂a∂r = -0.5 * k * (wn * (w * ∇ρ') + ρ * P * Ω)
     return a, ∂a∂r, ∂a∂v

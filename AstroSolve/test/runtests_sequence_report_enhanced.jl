@@ -28,7 +28,7 @@ using Epicycle
         toi = ImpulsiveManeuver(axes=VNB(), element1=1.5, element2=0.0, element3=0.0)
         
         var_toi = SolverVariable(
-            calc = ManeuverCalc(toi, sat, DeltaVVector()),
+            calc = Calc(delta_v, toi),
             name = "test_maneuver",
             lower_bound = [-2.0, -1.0, -1.0],
             upper_bound = [2.0, 1.0, 1.0],
@@ -71,7 +71,7 @@ using Epicycle
         toi = ImpulsiveManeuver(axes=VNB(), element1=1.0, element2=0.0, element3=0.0)
         
         var_toi = SolverVariable(
-            calc = ManeuverCalc(toi, sat, DeltaVVector()),
+            calc = Calc(delta_v, toi),
             name = "test_var",
             lower_bound = [-5.0, -1.0, -1.0],
             upper_bound = [5.0, 1.0, 1.0],
@@ -98,7 +98,7 @@ using Epicycle
         @test occursin("Variable Objects: 1 (3 optimization variables)", output)
         @test occursin("Constraint Objects: 1 (1 constraint functions)", output)
         @test occursin("Event 1: \"Test Maneuver\"", output)
-        @test occursin("test_var: DeltaVVector() (ManeuverCalc) (3 components)", output)
+        @test occursin("test_var: Delta-V (3 components)", output)
         @test occursin("Semi-major axis = 42000.0", output)   # the quantity, named
         
         # Test solution report content
@@ -111,7 +111,7 @@ using Epicycle
         sol_output = capture_output(report_solution, seq, mock_result)
         @test occursin("TRAJECTORY SOLUTION REPORT", sol_output)
         @test occursin("Converged: true", sol_output)
-        @test occursin("test_var (DeltaVVector() (ManeuverCalc)):", sol_output)
+        @test occursin("test_var (Delta-V):", sol_output)
         @test occursin("Component 1: 1.5", sol_output)
         @test occursin("Component 2: 0.2", sol_output)
         @test occursin("Component 3: -0.1", sol_output)
@@ -133,12 +133,12 @@ using Epicycle
         # Events
         prop_event = Event(
             name = "Propagation",
-            event = () -> propagate!(prop, sat, StopAt(sat, PosZ(), 0.0)),
+            event = () -> propagate!(prop, sat, StopAt(position_z, sat; equals = 0.0)),
         )
         
         toi = ImpulsiveManeuver(axes=VNB(), element1=1.0, element2=0.0, element3=0.0)
         var_toi = SolverVariable(
-            calc = ManeuverCalc(toi, sat, DeltaVVector()),
+            calc = Calc(delta_v, toi),
             name = "toi_dv",
             lower_bound = [-3.0, -1.0, -1.0],
             upper_bound = [3.0, 1.0, 1.0],
@@ -235,7 +235,7 @@ using Epicycle
         
         # Create a single-component variable (scalar orbital element)
         var_single = SolverVariable(
-            calc = OrbitCalc(sat, SMA()),
+            calc = Calc(semi_major_axis, sat),
             name = "sma_var",
             lower_bound = [40000.0],
             upper_bound = [45000.0],
@@ -253,7 +253,7 @@ using Epicycle
         add_events!(seq, test_event, Event[])
         
         output = capture_output(report_sequence, seq)
-        @test occursin("sma_var: SMA() (OrbitCalc) ∈ [40000.0, 45000.0]", output)
+        @test occursin("sma_var: Semi-major axis ∈ [40000.0, 45000.0]", output)
     end
 
     @testset "Inequality Constraints Test" begin
@@ -302,14 +302,14 @@ using Epicycle
         man2 = ImpulsiveManeuver(axes=VNB(), element1=1.5)
         
         var1 = SolverVariable(
-            calc = ManeuverCalc(man1, sat1, DeltaVVector()),
+            calc = Calc(delta_v, man1),
             name = "var1",
             lower_bound = [-2.0, -1.0, -1.0],
             upper_bound = [2.0, 1.0, 1.0]
         )
         
         var2 = SolverVariable(
-            calc = ManeuverCalc(man2, sat2, DeltaVVector()),
+            calc = Calc(delta_v, man2),
             name = "var2", 
             lower_bound = [-3.0, -1.0, -1.0],
             upper_bound = [3.0, 1.0, 1.0]
@@ -346,7 +346,7 @@ using Epicycle
         
         # Create variable with fixed bounds (lower == upper)
         var_fixed = SolverVariable(
-            calc = OrbitCalc(sat, SMA()),
+            calc = Calc(semi_major_axis, sat),
             name = "fixed_var",
             lower_bound = [42000.0],
             upper_bound = [42000.0],  # Same as lower
@@ -381,7 +381,7 @@ using Epicycle
         )
         
         var_test = SolverVariable(
-            calc = OrbitCalc(sat, SMA()),
+            calc = Calc(semi_major_axis, sat),
             name = "test_var",
             lower_bound = [42000.0],
             upper_bound = [42000.0]

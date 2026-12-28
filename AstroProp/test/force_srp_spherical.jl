@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: LicenseRef-GenAstro-SourceAvailable-1.0
 
 # Solar radiation pressure — open, Epicycle interface vs GMAT.
-# Two-body (point-mass Earth) + cannonball SRP, near-GEO, 1 day. Dependency-light (@assert + println).
+# Two-body (point-mass Earth) + cannonball SRP, near-GEO, 5 days.
 #
 # NOTE — assumes GMAT used POINT-MASS Earth gravity in this force model. At GEO a gravity field
 # (e.g. the default 4×4) would differ by ~km over a day; if that's what the run used, switch the
@@ -46,6 +46,7 @@ gmat = [ 40213.595533343,  11374.748122627,  995.17095544591,
 Δr = norm(gmat[1:3] .- yf[1:3]) * 1e3      # m
 Δv = norm(gmat[4:6] .- yf[4:6]) * 1e6      # mm/s
 
-@test Δr < 50.0
-@test Δv < 50.0
+# Measured 1.1 mm and 7.4e-5 mm/s on 2026-12-16.
+@test Δr < 0.01        # m
+@test Δv < 0.001       # mm/s
 end

@@ -35,7 +35,7 @@ function SolverVariable(; var=nothing, calc=nothing, name::String="",
                           scale=nothing, shift=nothing,
                           value=nothing,
                           role::AbstractRole = SolveFor(),
-                          covariance=nothing, process_noise=nothing)
+                          covariance=nothing, process_noise=nothing, components=nothing)
     if var === nothing && calc !== nothing &&
        lower_bounds === nothing && upper_bounds === nothing
         # The parameterized inner constructor, not the keyword outer one: this
@@ -46,13 +46,14 @@ function SolverVariable(; var=nothing, calc=nothing, name::String="",
                                                        scale = scale, shift = shift,
                                                        role = role,
                                                        covariance = covariance,
-                                                       process_noise = process_noise)
+                                                       process_noise = process_noise,
+                                                       components = components)
     end
     # A transcribed block is bounded, never estimated, so the estimation
     # keywords have no meaning on this branch.
-    (covariance === nothing && process_noise === nothing && role === SolveFor()) ||
+    (covariance === nothing && process_noise === nothing && role === SolveFor() && components === nothing) ||
         throw(ArgumentError(
-            "SolverVariable: role, covariance and process_noise belong to an " *
+            "SolverVariable: role, covariance, process_noise and components belong to an " *
             "estimated quantity, which is the calc form. This is the var form, " *
             "which a transcription bounds and scales."))
     n  = length(something(lower_bounds, upper_bounds))

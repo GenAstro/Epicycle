@@ -57,10 +57,6 @@ SPK()
 """
 struct SPK end
 
-# A time this close to a segment's first or last epoch is taken as that epoch. Files store epochs
-# to finite precision (SPK to about 0.1 µs), so a history read back can end a few nanoseconds
-# before the time it was written for; this keeps such a time evaluable without extrapolating.
-const _EDGE = 1e-6                                                     # s
 
 const _META = (interpolation = "interpolation", accelerations = "accelerations",
                covariances = "covariances", object_name = "object_name", object_id = "object_id",
@@ -72,6 +68,8 @@ function _format_of(path::AbstractString, format)
     ext == ".oem" && return OEM()
     ext == ".e" && return STKEphemeris()
     ext in (".bsp", ".spk") && return SPK()
+    added = ephemeris_format(Val(Symbol(ext)))
+    added === nothing || return added
     throw(ArgumentError("the extension $(repr(ext)) does not say which ephemeris format $(basename(path)) is; " *
                         "give format = OEM(), STKEphemeris() or SPK()"))
 end
@@ -83,7 +81,8 @@ end
 """
     read_ephemeris(path; format, kwargs...) -> SpacecraftHistory
 
-Read an ephemeris file into a `SpacecraftHistory`: CCSDS OEM, STK `.e` or JPL SPK.
+Read an ephemeris file into a `SpacecraftHistory`: CCSDS OEM, STK `.e`, JPL SPK, or a format another
+package adds. Given several paths of one format, the history holds each file's segments in turn.
 
 # Arguments
 - `path`: The file. Its extension, `.oem`, `.e` or `.bsp`, chooses the format.
@@ -132,6 +131,7 @@ function read_ephemeris(path::AbstractString; format = nothing, naif_id = nothin
                         strict::Bool = false, skip_bad_lines::Bool = false,
                         ref_frame = nothing, center = nothing, time_system = nothing)
     fmt = _format_of(path, format)
+    fmt isa Union{OEM, STKEphemeris, SPK} || return read_ephemeris(fmt, [String(path)])
     data = if fmt isa OEM
         read_oem(path; strict, skip_bad_lines, ref_frame = _name(ref_frame), center = _name(center),
                  time_system = _name(time_system))
@@ -143,7 +143,19 @@ function read_ephemeris(path::AbstractString; format = nothing, naif_id = nothin
             throw(ArgumentError("read_ephemeris: an SPK file names its frame and center by NAIF code; overrides are for OEM and STK"))
         read_spk(path; naif_id, step, strict)
     end
-    return _to_history(data, path)
+    h = _to_history(data, path)
+    # SPICE applies the later of two SPK segments that overlap, so a history from an SPK file does too.
+    fmt isa SPK && (h.overlap = :newest)
+    return h
+end
+
+function read_ephemeris(paths::AbstractVector{<:AbstractString}; format = nothing, kwargs...)
+    isempty(paths) && throw(ArgumentError("read_ephemeris: no files given"))
+    formats = [_format_of(p, format) for p in paths]
+    allequal(typeof.(formats)) || throw(ArgumentError("read_ephemeris: the files are of different formats"))
+    first(formats) isa Union{OEM, STKEphemeris, SPK} || return read_ephemeris(first(formats), String.(paths))
+    return SpacecraftHistory(reduce(vcat, (read_ephemeris(p; format, kwargs...).segments for p in paths));
+                             overlap = first(formats) isa SPK ? :newest : :error)
 end
 
 _name(x::Nothing) = nothing
@@ -179,8 +191,6 @@ end
 # Inspecting
 # ============================================================================================
 
-_segments(h::SpacecraftHistory) = filter(!isempty, h.segments)
-_segments(sat::Spacecraft) = _segments(sat.history)
 
 """
     epochs(eph) -> Vector{Time}
@@ -210,7 +220,7 @@ length(epochs(read_ephemeris(path)))
 11
 ```
 """
-epochs(eph::Union{SpacecraftHistory, Spacecraft}) = reduce(vcat, (s.times for s in _segments(eph)); init = Time{Float64}[])
+epochs(eph::Union{SpacecraftHistory, Spacecraft}) = reduce(vcat, (s.times for s in segments(eph)); init = Time{Float64}[])
 
 """
     span(eph) -> Tuple{Time, Time}
@@ -246,55 +256,6 @@ function span(eph::Union{SpacecraftHistory, Spacecraft})
 end
 
 """
-    coverage(eph) -> Vector{Tuple{Time, Time}}
-
-The intervals a history covers, in time order: segments that touch or overlap are merged, so a
-gap between segments shows as a gap between intervals. A segment's usable span, where its file
-gives one, limits what it covers.
-
-# Arguments
-- `eph`: A `SpacecraftHistory`, or a `Spacecraft`.
-
-# Returns
-A vector of `(start, stop)` tuples.
-
-# Examples
-```jldoctest
-using Epicycle
-t0 = Time("2026-10-21T00:00:00", UTC(), ISOT())
-sat = Spacecraft(state = CartesianState([7000.0, 0, 0, 0, 7.5, 1.0]), time = t0)
-prop = OrbitPropagator(ForceModel(PointMassGravity(earth, ())), IntegratorConfig(DP8(); abstol = 1e-12, reltol = 1e-12))
-propagate!(prop, sat, StopAt(sat, PropDurationSeconds(), 600.0))
-length(coverage(sat))
-
-# output
-
-1
-```
-"""
-function coverage(eph::Union{SpacecraftHistory, Spacecraft})
-    segs = _segments(eph)
-    isempty(segs) && return Tuple{Time, Time}[]
-    ref = first(_usable(segs[1]))
-    iv = sort([_usable(s) for s in segs]; by = x -> _seconds(ref, x[1]))
-    out = Tuple{Time, Time}[]
-    for (a, b) in iv
-        if !isempty(out) && _seconds(out[end][2], a) <= 0
-            _seconds(out[end][2], b) > 0 && (out[end] = (out[end][1], b))
-        else
-            push!(out, (a, b))
-        end
-    end
-    return out
-end
-
-function _usable(s::HistorySegment)
-    a = get(s.metadata, _META.useable_start, first(s.times))
-    b = get(s.metadata, _META.useable_stop, last(s.times))
-    return (a, b)
-end
-
-"""
     diagnostics(eph) -> Vector{Diagnostic}
 
 What the reader corrected or assumed when it read the file a history came from, as
@@ -324,7 +285,7 @@ first(diagnostics(read_ephemeris(path))).message
 ```
 """
 function diagnostics(eph::SpacecraftHistory)
-    for s in _segments(eph)
+    for s in segments(eph)
         haskey(s.metadata, _META.source) && return s.metadata[_META.source].diagnostics
     end
     return Diagnostic[]
@@ -333,140 +294,6 @@ end
 # ============================================================================================
 # Evaluating
 # ============================================================================================
-
-"""
-    state_at(eph, t; overlap = :error) -> Coordinate
-
-The interpolated state at `t`, with its coordinate system and epoch.
-
-# Arguments
-- `eph`: A `SpacecraftHistory`, or a `Spacecraft`.
-- `t`: The epoch, in any time scale.
-- `overlap`: Where two segments' usable spans overlap: `:error` (default), `:earlier` or `:later`.
-
-# Notes
-- The segment that covers `t` is interpolated with its declared method, Lagrange degree 7 when
-  none is declared, and never with points from another segment.
-- At an epoch two segments share, such as a maneuver, the later segment applies: the state after
-  the event.
-- `t` outside every segment, inside a gap, is an `ArgumentError` naming the nearest covered times.
-  A time within 1 µs of a segment's first or last epoch is taken as that epoch, since files store
-  epochs to finite precision.
-- Hermite interpolation uses the tabulated velocities. Lagrange interpolates positions and
-  velocities independently, as OEM and STK readers do; where a file has positions only, the
-  velocity is the derivative of the position polynomial.
-
-# Returns
-A `Coordinate` in the segment's coordinate system.
-
-# Examples
-```jldoctest
-using Epicycle
-t0 = Time("2026-10-21T00:00:00", UTC(), ISOT())
-sat = Spacecraft(state = CartesianState([7000.0, 0, 0, 0, 7.5, 1.0]), time = t0)
-prop = OrbitPropagator(ForceModel(PointMassGravity(earth, ())), IntegratorConfig(DP8(); abstol = 1e-12, reltol = 1e-12))
-propagate!(prop, sat, StopAt(sat, PropDurationSeconds(), 600.0))
-c = state_at(sat, Time("2026-10-21T00:05:00", UTC(), ISOT()))
-round(to_vector(CartesianState(c))[1]; digits = 3)
-
-# output
-
-6637.168
-```
-"""
-function state_at(eph::Union{SpacecraftHistory, Spacecraft}, t::Time; overlap::Symbol = :error)
-    overlap in (:error, :earlier, :later) || throw(ArgumentError("state_at: overlap must be :error, :earlier or :later"))
-    segs = _segments(eph)
-    isempty(segs) && throw(ArgumentError("state_at: the history is empty"))
-    covering = Int[]
-    for (k, s) in enumerate(segs)
-        a, b = _usable(s)
-        _seconds(a, t) >= -_EDGE && _seconds(t, b) >= -_EDGE && push!(covering, k)
-    end
-    if isempty(covering)
-        c = coverage(eph)
-        before = filter(iv -> _seconds(iv[2], t) > 0, c)
-        after = filter(iv -> _seconds(t, iv[1]) > 0, c)
-        near = String[]
-        isempty(before) || push!(near, "the history before it ends at $(_label(last(before)[2]))")
-        isempty(after) || push!(near, "the history after it starts at $(_label(first(after)[1]))")
-        throw(ArgumentError("state_at: $(_label(t)) is not covered" *
-                            (isempty(before) || isempty(after) ? "; there is no extrapolation" : ", it is in a gap") *
-                            ". " * join(near, "; ")))
-    end
-    k = if length(covering) == 1
-        only(covering)
-    else
-        # Two segments touching at t: the later one, the state after the event.
-        a, b = segs[covering[1]], segs[covering[end]]
-        shared = length(covering) == 2 && abs(_seconds(t, _usable(a)[2])) <= _EDGE && abs(_seconds(_usable(b)[1], t)) <= _EDGE
-        if shared || overlap == :later
-            covering[end]
-        elseif overlap == :earlier
-            covering[1]
-        else
-            throw(ArgumentError("state_at: segments $(join(covering, " and ")) both cover $(_label(t)); " *
-                                "choose one with overlap = :earlier or :later"))
-        end
-    end
-    return _interpolate_segment(segs[k], t)
-end
-
-function _label(t::Time)
-    system = _time_system_name(t.scale)
-    return _format_epoch(t, system, 3) * " " * system
-end
-
-function _interpolate_segment(s::HistorySegment, t::Time)
-    # One state, as a maneuver records: exact at its epoch, which is all it covers.
-    length(s.times) == 1 && return Coordinate(s.states[1], s.coordinate_system, t)
-    t0 = first(s.times)
-    N = length(s.times)
-    xt = clamp(_seconds(t0, t), 0.0, _seconds(t0, last(s.times)))   # within _EDGE of an end: that end
-    m = get(s.metadata, _META.interpolation, nothing)
-    m === nothing && (m = Lagrange(min(7, N - 1)))
-    N >= required_points(m) || (m = m isa Hermite ? Hermite(2N - 1) : Lagrange(N - 1))
-    # Positions only (an STK EphemerisTimePos file): Lagrange through the positions, the velocity
-    # from the polynomial's derivative.
-    positions_only = all(isnan, to_vector(s.states[1])[4:6])
-    positions_only && m isa Hermite && (m = Lagrange(min(7, N - 1)))
-    # Only the points the method uses are touched, so a call costs the same for any segment length.
-    idx = _window(s.times, t0, xt, required_points(m))
-    x = [_seconds(t0, s.times[i]) for i in idx]
-    vals = [to_vector(s.states[i]) for i in idx]
-    r = [SVector{3}(w[1:3]) for w in vals]
-    v = [SVector{3}(w[4:6]) for w in vals]
-    if positions_only
-        pos, vel = interpolate_with_derivative(m, x, r, xt)
-    elseif m isa Hermite
-        pos, vel = interpolate_with_derivative(m, x, r, v, xt)
-    else
-        pos, vel = interpolate(m, x, r, xt), interpolate(m, x, v, xt)
-    end
-    return Coordinate(CartesianState(vcat(pos, vel)), s.coordinate_system, t)
-end
-
-# The n consecutive points AstroRoutines would choose around xt (seconds from t0) in the whole
-# table: centered where the table allows, shifted inward at its ends, the extra point of an odd
-# count on the nearer side. Found by binary search, so only these points are converted.
-function _window(times::AbstractVector{<:Time}, t0::Time, xt::Real, n::Integer)
-    N = length(times)
-    sec(i) = _seconds(t0, times[i])
-    lo, hi = 1, N                                       # largest k with sec(k) <= xt
-    while lo < hi
-        mid = (lo + hi + 1) ÷ 2
-        sec(mid) <= xt ? (lo = mid) : (hi = mid - 1)
-    end
-    k = clamp(lo, 1, N - 1)
-    if iseven(n)
-        first = k - n ÷ 2 + 1
-    else
-        nearer = (xt - sec(k)) <= (sec(k + 1) - xt) ? k : k + 1
-        first = nearer - (n - 1) ÷ 2
-    end
-    first = clamp(first, 1, N - n + 1)
-    return first:first + n - 1
-end
 
 """
     position_difference(a, b) -> Vector{Float64}
@@ -504,9 +331,9 @@ true
 function position_difference(a::Union{SpacecraftHistory, Spacecraft}, b::Union{SpacecraftHistory, Spacecraft})
     out = Float64[]
     cov = coverage(b)
-    for s in _segments(a), (t, st) in zip(s.times, s.states)
+    for s in segments(a), (t, st) in zip(s.times, s.states)
         any(iv -> _seconds(iv[1], t) >= -_EDGE && _seconds(t, iv[2]) >= -_EDGE, cov) || continue
-        cb = state_at(b, t; overlap = :later)
+        cb = state_at(b, t)
         xb = cb.coord_sys == s.coordinate_system ? to_vector(CartesianState(cb)) :
              to_vector(CartesianState(cb, s.coordinate_system))
         xa = to_vector(st)
@@ -604,7 +431,7 @@ function write_ephemeris(path::AbstractString, source::Union{SpacecraftHistory, 
     fmt isa SPK && coordinate_system !== nothing && !(coordinate_system.axes isa ICRF) &&
         throw(ArgumentError("write_ephemeris: SPK holds states in ICRF axes (SPICE's J2000), not " *
             "$(nameof(typeof(coordinate_system.axes))); leave coordinate_system out and each segment is rotated to ICRF"))
-    segs = _writable(_segments(source))
+    segs = _writable(segments(source))
     isempty(segs) && throw(ArgumentError("write_ephemeris: nothing to write; the history is empty" *
         (source isa Spacecraft ? " (was the spacecraft propagated?)" : "")))
     fmt isa SPK && !discard_unsupported &&
@@ -646,7 +473,7 @@ end
 # The classification of the file a history was read from, or "" for a propagation or an
 # unmarked file.
 function _source_classification(source)
-    for s in _segments(source)
+    for s in segments(source)
         src = get(s.metadata, _META.source, nothing)
         src === nothing || !haskey(src, :classification) || isempty(src.classification) || return src.classification
     end
@@ -700,7 +527,7 @@ function _to_segment(s::HistorySegment, target, step, interpolation, sys, object
         total - last(offs) > 1e-9 && push!(offs, total)
         newtimes = [_seconds_after(t0, o) for o in offs]
         newtimes[end] = last(times)
-        states = [SVector{6, Float64}(to_vector(CartesianState(_interpolate_segment(s, t)))) for t in newtimes]
+        states = [SVector{6, Float64}(to_vector(CartesianState(state_at(s, t)))) for t in newtimes]
         times = newtimes
     end
     if target != cs

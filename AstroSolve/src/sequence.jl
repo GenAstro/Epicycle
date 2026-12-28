@@ -322,14 +322,12 @@ add_sequence!(seq, toi, prop, moi)
 ```
 """
 function add_sequence!(seq::Sequence, events::Event...)
-    if isempty(events)
-        return
-    end
-    
-    # Each event depends on the previous (first event implicitly has no dependencies)
+    isempty(events) && return nothing
+    add_events!(seq, events[1], Event[])      # the first runs first, with no dependencies
     for i in 2:length(events)
         add_events!(seq, events[i], [events[i-1]])
     end
+    return nothing
 end
 
 """

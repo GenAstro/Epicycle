@@ -83,13 +83,45 @@ match points. The choice changes the numerical problem, not the mission definiti
 constraints, objectives, and links use the same vocabulary across transcriptions. This also allows
 different transcription methods to appear in one sequence.
 
-## Derivatives
+## Functions and derivatives
 
-AstroSolve needs derivatives of objectives, constraints, and dynamics. It uses derivatives declared
-with `@partial` where provided and automatic differentiation where supported. Event-sequence
-parameter optimization can use finite differences. Functions differentiated automatically must not
-assume `Float64` inputs. `check_partials` compares declared derivatives with finite differences
-before a solve.
+A problem is written with two kinds of function, and each has its own way of getting derivatives.
+
+A *quantity* is a function of an object: `semi_major_axis(sat)`, `delta_v(burn)`, or one you
+write, such as `geocentric_latitude(sc)`. Event sequences constrain and vary quantities, `history`
+reads them, and estimation estimates them. A *phase function* is a function of a phase's variables,
+written against its context: `speed(c) = [state(c).v]`. Phases use phase functions as
+constraints, objectives and dynamics.
+
+A collocation phase also accepts a quantity at an endpoint. It reads the quantity from the
+endpoint state, in the phase's coordinate system and at the phase's epoch:
+
+```julia
+Constraint(semi_major_axis, phase; equals = 11000.0, at = Final(), scale = DU)
+```
+
+Inside a phase function, `subject_at(phase, y, t)` turns a state into something a quantity reads.
+
+| Where the function is used | How its derivative is found |
+|:---|:---|
+| Event sequence (`Event`, `Vary`, `Constraint`) | Finite differences of the whole sequence |
+| Phase (collocation, Sims-Flanagan, MGAnDSMs) | A partial declared with `@partial`; otherwise automatic differentiation, or finite differences for a Sims-Flanagan constraint |
+| Estimation | Analytic partials from the force and measurement models, carried through the state transition matrix |
+
+Event sequences use finite differences because an analytic derivative would have to be chained
+through every event, including propagation, maneuvers, and epoch and duration changes, for an
+arbitrary graph. A partial declared for a quantity with `output_partial` is not used by any solver.
+
+`@partial(f, wrt)` declares the derivative of a phase function:
+
+```julia
+@partial(speed, state) do c
+    [0.0 0.0 1.0]
+end
+```
+
+A function differentiated automatically must not assume `Float64` inputs. `check_partials`
+compares the declared partials with finite differences before a solve.
 
 ## References
 

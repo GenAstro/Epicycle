@@ -9,7 +9,7 @@
 # return a `DiscreteCallback` instead of a `ContinuousCallback`.
 #
 # What we lose: root-finding precision. DiscreteCallback fires at the accepted-step
-# endpoint where MeanSMA has already crossed below the target — overshoot up to one
+# endpoint where the mean SMA has already crossed below the target — overshoot up to one
 # step-length of orbit time (~5–20 s at LEO with tol=1e-10). Fine for a diagnostic.
 #
 # What we gain: no dense-output interpolant evaluations, no sub-step polling. Should
@@ -24,7 +24,7 @@
 
 using AstroProp
 using AstroModels, AstroStates, AstroEpochs
-using AstroCallbacks: MeanSMA, OrbitCalc, get_calc
+using AstroCallbacks: mean_long_sma
 using AstroUniverse: earth
 using OrdinaryDiffEqVerner: Vern9
 using SciMLBase: ContinuousCallback, DiscreteCallback, terminate!
@@ -37,12 +37,12 @@ function AstroProp._build_callback(cond::AstroProp.StopAt, dynsys)
     var     = cond.var
     target  = cond.target
     dir     = cond.direction
-    calc    = AstroProp.make_calc(subject, var)
+    calc    = var
 
     start = AstroProp._start_epoch(dynsys.forces, dynsys.spacecraft[1])
     function cond_fn(u, t, integ)
         AstroProp._subject_update_from_u!(subject, dynsys, u, start, t)
-        val = get_calc(calc)
+        val = calc()
         return dir < 0 ? val <= target :
                dir > 0 ? val >= target :
                          false                     # dir==0 unsupported by this diagnostic
@@ -76,7 +76,7 @@ end
 
 function run_once(sat, prop)
     return propagate!(prop, sat,
-        StopAt(sat, MeanSMA(), MEAN_SMA_TARGET; direction=-1))
+        StopAt(mean_long_sma, sat; equals = MEAN_SMA_TARGET, direction=-1))
 end
 
 # ── Warmup + reference ───────────────────────────────────────────────────────
@@ -89,7 +89,7 @@ println("  ODE steps:  ", nsteps_ref)
 println("  Final time: ", round(tf_ref_days; digits=3), " days")
 
 # ── Benchmark ────────────────────────────────────────────────────────────────
-println("\nBenchmarking propagate! (DiscreteCallback) to MeanSMA = $(MEAN_SMA_TARGET) km ...")
+println("\nBenchmarking propagate! (DiscreteCallback) to a mean SMA of $(MEAN_SMA_TARGET) km ...")
 b = @benchmark run_once(sat, prop) setup=(sat = make_sat(); prop = make_prop()) evals=1 samples=5 seconds=600
 
 show(stdout, MIME"text/plain"(), b)

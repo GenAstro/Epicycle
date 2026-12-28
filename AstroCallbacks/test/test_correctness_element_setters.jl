@@ -4,26 +4,12 @@
 # =============================================================================
 # Setting one Keplerian element changes that element and nothing else.
 #
-# This is the property the shipped setters violated. Each rebuilt a
-# `KeplerianState` positionally, and four of the five passed the arguments in
-# the wrong order:
+# An earlier setter rebuilt a `KeplerianState` positionally with RAAN and AOP
+# in the wrong slots, so setting the semi-major axis also swapped them. The
+# orbit it produced was valid, only rotated, so nothing else caught it.
 #
-#     KeplerianState(a, e, i, raan, aop, ta)          # the constructor
-#     KeplerianState(newval, s.ecc, s.inc, s.aop, s.raan, s.ta)   # sma, as shipped
-#
-# so `set_calc!(OrbitCalc(sat, SMA()), 8000.0)` also swapped RAAN and AOP —
-# silently, because the resulting orbit is perfectly valid, just rotated in its
-# plane and about its pole. Measured before the fix:
-#
-#     before : sma 6328.468  raan 5.034140  aop 5.346374
-#     after  : sma 8000.000  raan 5.346374  aop 5.034140
-#
-# Only `raan` was correct, and only because its new value happens to land in
-# slot four. There is no `aop` setter, which is why nothing caught it.
-#
-# The test is written as the invariant rather than against the four known
-# cases, so any future permutation error fails here — including in a setter
-# that does not exist yet.
+# The test is written as the invariant rather than against known cases, so any
+# future permutation error fails here, including in a setter not written yet.
 # =============================================================================
 
 using Test
@@ -50,27 +36,25 @@ function _subject()
 end
 
 @testset "setting one element leaves the others alone" begin
-    # `aop` is deliberately absent — there is no setter for it. Every element
-    # that *can* be set is covered.
-    settable = ((SMA(),  :sma,  8000.0),
-                (Ecc(),  :ecc,  0.20),
-                (Inc(),  :inc,  deg2rad(35.0)),
-                (RAAN(), :raan, deg2rad(200.0)),
-                (TA(),   :ta,   deg2rad(120.0)))
+    settable = ((semi_major_axis!,       :sma,  8000.0),
+                (eccentricity!,          :ecc,  0.20),
+                (inclination!,           :inc,  deg2rad(35.0)),
+                (raan!,                  :raan, deg2rad(200.0)),
+                (argument_of_periapsis!, :aop,  deg2rad(40.0)),
+                (true_anomaly!,          :ta,   deg2rad(120.0)))
 
-    for (tag, name, target) in settable
+    for (setter!, name, target) in settable
         @testset "$(name)" begin
             sat = _subject()
             before = _elements(sat)
 
-            set_calc!(OrbitCalc(sat, tag), target)
+            setter!(sat; to = target)
             after = _elements(sat)
 
             # The one asked for moved to the value asked for.
             @test getfield(after, name) ≈ target atol = 1e-9
 
-            # Every other element is untouched. This is the assertion the
-            # shipped code failed: RAAN and AOP traded places.
+            # Every other element is untouched.
             for other in _ELEMENTS
                 other === name && continue
                 @test getfield(after, other) ≈ getfield(before, other) atol = 1e-9
@@ -93,12 +77,12 @@ end
 @testset "reading an element round-trips through set" begin
     # Setting an element to the value it already has must be a no-op. A
     # permutation error shows up here too, and it needs no target value.
-    for (tag, name) in ((SMA(), :sma), (Ecc(), :ecc), (Inc(), :inc),
-                        (RAAN(), :raan), (TA(), :ta))
+    for (setter!, name) in ((semi_major_axis!, :sma), (eccentricity!, :ecc), (inclination!, :inc),
+                            (raan!, :raan), (argument_of_periapsis!, :aop), (true_anomaly!, :ta))
         sat = _subject()
         before = _elements(sat)
 
-        set_calc!(OrbitCalc(sat, tag), getfield(before, name))
+        setter!(sat; to = getfield(before, name))
         after = _elements(sat)
 
         for e in _ELEMENTS

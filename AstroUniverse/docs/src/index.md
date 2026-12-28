@@ -5,23 +5,24 @@ CurrentModule = AstroUniverse
 # AstroUniverse
 
 The AstroUniverse package provides celestial-body definitions, physical constants, SPICE
-ephemerides, and orientation models. Other packages such as AstroFrames, AstroProp, and
-AstroSolve use these to build coordinate systems, evaluate forces, and estimate trajectories.
+ephemerides, and IAU cartographic orientation models. Other packages such as AstroFrames, AstroProp, and
+AstroSolve use these to build coordinate frames, evaluate forces, and estimate trajectories.
 
-The `CelestialBody` type holds a body's gravitational parameter, radius, flattening, and NAIF ID.
-The package includes the Sun, the Moon, all eight planets, and Pluto, and you can define your own
-bodies. Ephemeris functions such as `translate` and the lunar orientation models read SPICE kernels,
-which are downloaded on first use and cached for later sessions. Body orientation is a model set on
-the body. Earth orientation uses data published by the International Earth Rotation and Reference
-Systems Service (IERS).
+The `CelestialBody` struct allows you to define a body's physical properties such as the orientation model,
+gravitational parameter, radius, flattening, and NAIF ID among others. The package includes the Sun, the Moon, 
+all eight planets, and Pluto, and you can define your ownbodies. Ephemeris functions such as `translate` and the lunar orientation models read SPICE kernels,
+which are downloaded on first use and cached for later sessions. 
 
-AstroUniverse defines the interface for corrections to Earth orientation. Precision corrections
-are available in the `EpicycleEnterprise` package.
+The package provides utlities to manage SPICE kernels including loading, unloading, and reporting the state of the SPICE kernel pool.
+Utility functions for managing leap seconds for both the FK5 and modern IAU rotation theories are also provided. 
+
+AstroUniverse defines the interface for corrections to Earth orientation. Precision corrections such as tidal model for example, 
+and media correction models are available in the `EpicycleEnterprise` package.
 
 ## Quick Start
 
-Start by reading a built-in body's properties or defining a body of your own. Distances are in
-kilometers, and gravitational parameters are in km³/s².
+The example below shows how to create set fields on a celestial body, how to create a new celestial body, and how to 
+perform translations between bodies.
 
 ```julia
 using AstroUniverse
@@ -55,48 +56,57 @@ body_axes_rotation(orientation_model(mars), mars.naifid, t)
 
 ## Celestial Bodies
 
-The built-in bodies are `sun`, `mercury`, `venus`, `earth`, `moon`, `mars`, `jupiter`, `saturn`,
-`uranus`, `neptune`, and `pluto`.
+Build in bodies include `sun`, `mercury`, `venus`, `earth`, `moon`, `mars`, `jupiter`, `saturn`,
+`uranus`, `neptune`, and `pluto`. The table below shows fields on a `CelestialBody` with brief explanations and default values. 
 
-Each `CelestialBody` stores a name, gravitational parameter, equatorial radius, flattening, and NAIF
-ID. To create a body, provide `name`, `mu`, `equatorial_radius`, and `naifid`. Flattening defaults to
-zero, a sphere, so nothing of Earth's is assumed.
 
-You can change a body's gravitational parameter with `set_gravparam!` or by assigning its `mu` field.
-The gravitational parameter and radius must be finite and positive, and flattening must be finite and
-in [0, 1). These checks apply when you create a body and whenever you change one of these fields.
+| Field | Type | Unit | Required | Default | Allowed values |
+|:------|:-----|:-----|:---------|:--------|:---------------|
+| `name` | `String` | | yes | | any |
+| `mu` | `T` | km³/s² | yes | | finite, greater than 0 |
+| `equatorial_radius` | `T` | km | yes | | finite, greater than 0 |
+| `flattening` | `T` | | no | `0.0` | finite, in [0, 1) |
+| `naifid` | `Int` | | yes | | any NAIF ID |
+| `texture_file` | `String` | | no | `""` | path to an image, or empty |
 
-```julia
-using AstroUniverse
+`T` is one numeric type shared by `mu`, `equatorial_radius`, and `flattening` to support differentiation. The orientation model
+is not a field; `set_orientation!` sets it for a body. 
 
-# Read a body's value
-get_gravparam(moon)
+The table below shows the functions used to set and get Celestial body properties and values such as its orientation and translations. 
 
-# Use a different value for the rest of the session
-set_gravparam!(moon, 4902.8)
-```
+| Function | What it does |
+|:---------|:-------------|
+| `CelestialBody(; name, mu, equatorial_radius, naifid, flattening, texture_file)` | Create a body |
+| `get_gravparam(body)` | Return μ |
+| `set_gravparam!(body, mu)` | Set μ |
+| `translate(from, to, t)` | Return the position of `to` relative to `from` |
+| `translate_state(from, to, t)` | Return the position and velocity of `to` relative to `from` |
+| `set_orientation!(body, model)` | Set the body's orientation model |
+| `orientation_model(body)` | Return the body's orientation model |
+| `has_orientation_model(body)` | Return whether the body has an orientation model |
+| `body_axes_rotation(model, naifid, t)` | Return the 6×6 matrix from inertial axes to the body's axes |
+| `orientation_parameters(body)` | Return the orientation model's parameters that can be set |
+| `set_orientation_parameters!(body, nt)` | Set parameters of the body's orientation model |
+| `iau2015_orientation(body, t)` | Return the IAU 2015 pole and prime-meridian values and rates |
 
-Changing a built-in body changes the shared object for the current Julia session, so other code using
-that body sees the new value.
 
-The table lists the built-in constants and their sources.
+The table lists the built-in `CelestialBody` default values.
 
-| Body | μ, km³/s² | Equatorial radius, km | μ source | Shape source |
-|:-----|--:|--:|:--|:--|
-| Sun | 1.3271244004127942e11 | 695700 | `gm_de440.tpc` | `pck00011.tpc` |
-| Mercury | 22031.868551400003 | 2440.53 | `gm_de440.tpc` | `pck00011.tpc` |
-| Venus | 324858.592 | 6051.8 | `gm_de440.tpc` | `pck00011.tpc` |
-| Earth | 398600.4418 | 6378.137 | WGS84 | WGS84 |
-| Moon | 4902.8001184575496 | 1737.4 | `gm_de440.tpc` | `pck00011.tpc` |
-| Mars | 42828.375815756102 | 3396.19 | `gm_de440.tpc`, system | `pck00011.tpc` |
-| Jupiter | 1.2671276409999998e8 | 71492 | `gm_de440.tpc`, system | `pck00011.tpc` |
-| Saturn | 3.7940584841799997e7 | 60268 | `gm_de440.tpc`, system | `pck00011.tpc` |
-| Uranus | 5.7945563999999985e6 | 25559 | `gm_de440.tpc`, system | `pck00011.tpc` |
-| Neptune | 6.8365271005803989e6 | 24764 | `gm_de440.tpc`, system | `pck00011.tpc` |
-| Pluto | 975.5 | 1188.3 | `gm_de440.tpc`, system | `pck00011.tpc` |
+| Body | μ, km³/s² | Equatorial radius, km | Flattening | μ source | Shape source |
+|:-----|--:|--:|--:|:--|:--|
+| Sun | 1.3271244004127942e11 | 695700 | 0 | `gm_de440.tpc` | `pck00011.tpc` |
+| Mercury | 22031.868551400003 | 2440.53 | 0.0009301258333230811 | `gm_de440.tpc` | `pck00011.tpc` |
+| Venus | 324858.592 | 6051.8 | 0 | `gm_de440.tpc` | `pck00011.tpc` |
+| Earth | 398600.4418 | 6378.137 | 0.0033528106647474805 | WGS84 | WGS84 |
+| Moon | 4902.8001184575496 | 1737.4 | 0 | `gm_de440.tpc` | `pck00011.tpc` |
+| Mars | 42828.375815756102 | 3396.19 | 0.005886007555525485 | `gm_de440.tpc`, system | `pck00011.tpc` |
+| Jupiter | 1.2671276409999998e8 | 71492 | 0.06487439154031216 | `gm_de440.tpc`, system | `pck00011.tpc` |
+| Saturn | 3.7940584841799997e7 | 60268 | 0.09796243445941466 | `gm_de440.tpc`, system | `pck00011.tpc` |
+| Uranus | 5.7945563999999985e6 | 25559 | 0.022927344575296327 | `gm_de440.tpc`, system | `pck00011.tpc` |
+| Neptune | 6.8365271005803989e6 | 24764 | 0.017081246971410113 | `gm_de440.tpc`, system | `pck00011.tpc` |
+| Pluto | 975.5 | 1188.3 | 0 | `gm_de440.tpc`, system | `pck00011.tpc` |
 
-A body's flattening comes from the polar and equatorial radii of the same source. Earth's is
-1/298.257223563.
+
 
 ## Choosing Gravitational Parameters
 

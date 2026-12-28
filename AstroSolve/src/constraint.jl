@@ -164,7 +164,7 @@ func_eval(Constraint(position_magnitude, sat; equals = 7000.0))
 ```
 """
 function func_eval(constraint::Constraint)
-    val = get_calc(constraint.calc)
+    val = constraint.calc()
     if isa(val, Number)
         return [val]
     elseif isa(val, AbstractVector)

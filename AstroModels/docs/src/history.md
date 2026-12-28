@@ -1,280 +1,245 @@
-# Spacecraft History
+# History
 
-Trajectory history is automatically recorded during spacecraft propagation and organized into segments. This guide covers the history data structures and how to access trajectory data. 
+A spacecraft's `history` records its trajectory, whether propagated or read from a file, and
+answers two questions about it: what was the state at a given time, and what times are covered.
 
-`SpacecraftHistory` stores the time-ordered position and velocity data generated during propagation. History is organized into **segments** - continuous chunks of trajectory separated by discontinuities (e.g., maneuvers) or mission phases.
+The trajectory is held as segments. A segment is one continuous arc: its epochs, its states, its
+coordinate system and a name. A maneuver, a gap or a new propagation starts a new segment.
 
-## Data Structures
+## How a History Is Filled
 
-### SpacecraftHistory
+Most histories are filled for you. Each `propagate!` call records one segment, `maneuver!`
+records a one-state segment at the burn, and `read_ephemeris` reads files into a new history with
+one segment per data block.
 
-Container for all trajectory segments:
-
-<!-- doc-fragment -->
-```julia
-mutable struct SpacecraftHistory
-    segments::Vector{HistorySegment}      # Solution trajectory
-    iterations::Vector{HistorySegment}    # Solver iterations (diagnostic)
-    record_segments::Bool                  # Enable solution recording
-    record_iterations::Bool                # Enable iteration recording
-end
-```
-
-**Two types of segments:**
-- **`segments`**: Final solution trajectory (mission data)
-- **`iterations`**: Solver convergence iterations (diagnostic data)
-
-### HistorySegment
-
-A continuous segment of trajectory data:
-
-<!-- doc-fragment -->
-```julia
-struct HistorySegment
-    times::Vector{Time{Float64}}              # Time points
-    states::Vector{CartesianState{Float64}}   # Position/velocity states
-    coordinate_system::CoordinateSystem        # Reference frame
-    name::String                               # Segment identifier
-    metadata::Dict{String, Any}                # Extensible metadata
-end
-```
-
-**Key points:**
-- States always stored as `Float64` (automatic conversion from AD types)
-- Parallel `times` and `states` vectors
-- Coordinate system applies to entire segment
-- Optional name for identification
-
-## Accessing History Data
-
-Spacecraft history is automatically populated during propagation and maneuvers. The examples below use a spacecraft `sat` with populated history created by this setup:
-
-!!! note "Full Epicycle Ecosystem Required"
-    The setup below requires AstroProp and AstroManeuvers. The data access examples below work with any populated `SpacecraftHistory`.
+!!! note "Needs AstroProp and AstroManeuvers"
+    The setup below uses AstroProp and AstroManeuvers through `Epicycle`. Everything after it
+    works on any `SpacecraftHistory`, however it was filled.
 
 ```julia
 using Epicycle
-using LinearAlgebra
-    
-# Create spacecraft
+
 sat = Spacecraft()
 
-# Setup propagator
-gravity = PointMassGravity(earth, ())  # Only Earth gravity
+gravity = PointMassGravity(earth)
 forces  = ForceModel(gravity)
-integ   = IntegratorConfig(DP8(); abstol=1e-12, reltol=1e-12, dt=60.0)
+integ   = IntegratorConfig(DP8(); abstol = 1e-12, reltol = 1e-12, dt = 60.0)
 prop    = OrbitPropagator(forces, integ)
 
-# Setup maneuver
-toi = ImpulsiveManeuver(
-    axes = VNB(),
-    element1 = 2.518,
-)
+toi = ImpulsiveManeuver(axes = VNB(), element1 = 2.518)
 
-# Propagate and maneuver - this populates history
 propagate!(prop, sat, StopAt(sat, PropDurationDays(), 0.5))
 maneuver!(sat, toi)
 propagate!(prop, sat, StopAt(sat, PropDurationDays(), 0.5))
 
-# sat.history now contains 3 segments
+sat.history
+```
+```
+SpacecraftHistory, 3 segments, 2015-09-21T12:24:20.184 TT to 2015-09-22T12:24:20.184 TT
+  1  propagate  2015-09-21T12:24:20.184 to 2015-09-22T00:24:20.184   368 states
+  2  maneuver   2015-09-22T00:24:20.184                              1 state
+  3  propagate  2015-09-22T00:24:20.184 to 2015-09-22T12:24:20.184   61 states
 ```
 
+A history read from files:
 
-### Basic Access
-
-<!-- doc-continue -->
 ```julia
-# Access segments
-history = sat.history
-segments = history.segments
-
-# Number of segments
-n = length(history)
-
-# Check if empty
-is_empty = isempty(history)
-
-# Get specific segment
-segment = history[1]              # First segment
-segment = history.segments[2]     # Second segment
+h = read_ephemeris(["day1.oem", "day3.oem"])
 ```
 
-### Iteration
+## Reading States
 
-<!-- doc-continue -->
+`state_at` gives the state at any covered time, interpolated within the one segment that covers
+it, in that segment's coordinate system:
+
 ```julia
-# Iterate over all segments
-for segment in sat.history
-    println("Segment: $(segment.name)")
-    println("  Points: $(length(segment.times))")
+c = state_at(sat, t)          # a spacecraft, or a history: state_at(sat.history, t)
+```
+
+At a maneuver the trajectory has two states, one before the burn and one after. `state_at` gives
+the state after it; `side = :before` gives the state before it:
+
+```julia
+state_at(sat, t_burn)                    # after the burn
+state_at(sat, t_burn; side = :before)    # before it
+```
+
+`coverage` lists the covered intervals in time order. Segments that meet, as at a maneuver, are
+joined into one interval, so a second interval means a gap:
+
+```julia
+h = read_ephemeris(["day1.oem", "day3.oem"])
+coverage(h)
+```
+```
+2-element Vector{Tuple{Time{Float64}, Time{Float64}}}:
+ (2026-10-21T00:00:00.000 TAI, 2026-10-22T00:00:00.000 TAI)
+ (2026-10-23T00:00:00.000 TAI, 2026-10-24T00:00:00.000 TAI)
+```
+
+There is no extrapolation. A time in a gap, or outside the history, is an error that names the
+nearest covered times:
+
+```julia
+state_at(h, t_day2)
+```
+```
+ERROR: ArgumentError: state_at: 2026-10-22T12:00:00.000 TAI is in a gap. The history before it
+ends at 2026-10-22T00:00:00.000 TAI; the history after it starts at 2026-10-23T00:00:00.000 TAI
+```
+
+Where a file gives a usable span narrower than its data, the segment covers only that span.
+
+## Overlapping Segments
+
+Segments overlap when two of them cover the same time: propagating the same interval twice, or
+reading a predicted and a definitive file for the same days. They may give different states, so
+the history does not choose silently. By default, `state_at` in an overlap is an error, and
+`show` lists the overlap:
+
+```julia
+propagate!(prop, sat, StopAt(sat, PropDurationDays(), 1.0))
+sat.state = x0; sat.time = t0                       # start again, with drag
+propagate!(prop_drag, sat, StopAt(sat, PropDurationDays(), 1.0))
+sat.history
+```
+```
+SpacecraftHistory, 2 segments, 2026-10-21T00:00:00.000 TAI to 2026-10-22T00:00:00.000 TAI
+  1  propagate  2026-10-21T00:00:00.000 to 2026-10-22T00:00:00.000   1204 states
+  2  propagate  2026-10-21T00:00:00.000 to 2026-10-22T00:00:00.000   1211 states
+  Segments 1 and 2 overlap from 2026-10-21T00:00:00.000 to 2026-10-22T00:00:00.000; overlap = :error
+```
+```julia
+state_at(sat, t0)
+```
+```
+ERROR: ArgumentError: state_at: 2026-10-21T00:00:00.000 TAI is covered by segments 1 and 2, which
+overlap. Choose with history.overlap = :newest, :oldest, or segments in order of preference
+```
+
+The history's `overlap` setting chooses, and every reader follows it, `state_at` and `coverage`
+alike:
+
+```julia
+sat.history.overlap = :newest      # the segment recorded last; here the drag run
+sat.history.overlap = :oldest      # the segment recorded first
+sat.history.overlap = [1]          # by segment number, as show prints it
+```
+
+For files, name the file to prefer. Every segment read from it wins where it overlaps another, and
+the other file fills in elsewhere:
+
+```julia
+h = read_ephemeris(["predict.oem", "definitive.oem"])
+h.overlap = ["definitive.oem"]
+state_at(h, t)
+```
+
+A segment recorded twice with identical states, such as the same file read twice, is not an
+overlap; `show` notes it.
+
+Segments that only meet, as at a maneuver or between consecutive `propagate!` calls, are not
+overlaps and need no choice.
+
+## Recording Your Own Trajectory
+
+To record a trajectory you compute yourself, step by step, start a segment, record each sample
+and end the segment:
+
+```julia
+cs = sat.coord_sys
+
+start_segment!(sat.history, cs; name = "coast 1")
+record!(sat.history, sat.time, to_posvel(sat))
+for k in 1:60
+    x, t = my_step(sat, 60.0)                  # your integrator, one 60 s step
+    set_posvel!(sat, x); sat.time = t
+    record!(sat.history, t, x)
 end
+end_segment!(sat.history)
+
+maneuver!(sat, burn)
+
+start_segment!(sat.history, cs; name = "coast 2")
+# ... record! each step ...
+end_segment!(sat.history)
 ```
 
-### Segment Data
+The history checks what it is given:
 
-<!-- doc-continue -->
+- `record!` with no segment started is an error, and so is `start_segment!` while one is open.
+- `maneuver!` while a segment is open is an error: end the arc before the burn.
+- Each epoch must continue in the segment's direction, forward or, for a backward propagation,
+  backward, with no repeats.
+- States are copied and stored as `Float64`, so changing your variables afterward, or recording
+  from a differentiable calculation, leaves an ordinary record.
+
+A segment can be read while it is open, up to its last sample.
+
+If the loop might throw, the block form ends the segment however the block exits, and keeps the
+samples recorded before an error:
+
 ```julia
-segment = history.segments[1]
-
-# Access times and states
-times = segment.times                    # Vector{Time{Float64}}
-states = segment.states                  # Vector{CartesianState{Float64}}
-
-# Get coordinate system
-coord_sys = segment.coordinate_system
-
-# Get name and metadata
-name = segment.name
-metadata = segment.metadata
-```
-
-### Extracting Position/Velocity
-
-<!-- doc-continue -->
-```julia
-# Loop over states in a segment
-for (t, state) in zip(segment.times, segment.states)
-    x, y, z = state.position
-    vx, vy, vz = state.velocity
-    # Process data...
-end
-```
-
-## Solution vs Iterations
-
-### Solution Trajectory (segments)
-
-The `segments` field contains the final mission trajectory:
-
-<!-- doc-continue -->
-```julia
-# Final trajectory after propagation or optimization
-for segment in sat.history.segments
-    # This is the actual mission trajectory
-end
-```
-
-This is what you use for:
-- Visualization (plotting orbits)
-- Ephemeris generation
-- Mission analysis
-- Reports
-
-### Solver Iterations (iterations)
-
-The `iterations` field contains diagnostic data from trajectory optimization:
-
-<!-- doc-continue -->
-```julia
-# Check if iterations were recorded
-if !isempty(sat.history.iterations)
-    println("Solver iterations: ", length(sat.history.iterations))
-    
-    # Analyze convergence
-    for iteration in sat.history.iterations
-        # Each iteration is a full trajectory attempt
+start_segment!(sat.history, cs; name = "coast 1") do
+    for k in 1:60
+        x, t = my_step(sat, 60.0)
+        record!(sat.history, t, x)
     end
 end
 ```
 
-Iterations are **opt-in** and used for:
-- Debugging convergence problems
-- Visualizing optimization process
-- Performance analysis
+A complete segment, such as one built from data you already have, is added in one call:
 
-See [AstroSolve documentation](https://genastro.github.io/Epicycle/AstroSolve/dev/) for `solve_trajectory!(...; record_iterations=true)`.
+```julia
+push_segment!(sat.history, HistorySegment(times, states, cs; name = "from data"))
+```
 
-## Recording Control
+## Looking Inside Segments
 
-History recording is controlled by flags:
+The history indexes and iterates like a vector of segments, in the order they were recorded:
 
-<!-- doc-continue -->
 ```julia
 history = sat.history
 
-# Check recording status
-history.record_segments      # true = recording solution
-history.record_iterations    # true = recording iterations
+length(history)
+segment = history[1]
 
-# Flags are typically managed by solver
-# Users rarely need to modify these directly
-```
-
-**Default behavior:**
-- `record_segments = true`: Solution trajectory is recorded
-- `record_iterations = false`: Iterations not recorded (saves memory)
-
-## Common Patterns
-
-### Check for Data
-
-<!-- doc-continue -->
-```julia
-# Check if spacecraft has history
-if !isempty(sat.history)
-    println("History contains $(length(sat.history)) segments")
-else
-    println("No history recorded")
+for segment in history
+    println(segment.name, ": ", length(segment.times), " states")
 end
 ```
 
-### Multi-Segment Missions
+A segment's fields are its record:
 
-<!-- doc-continue -->
 ```julia
-# After multi-phase mission
-propagate!(prop, sat, StopAt(sat, PropDurationDays(), 0.5))
-maneuver!(sat, toi)
-propagate!(prop, sat, StopAt(sat, PropDurationDays(), 0.5))
+segment.times                # Vector{Time{Float64}}
+segment.states               # Vector{CartesianState{Float64}}
+segment.coordinate_system
+segment.name
+segment.metadata             # for a file: its source, interpolation method and usable span
+```
 
-# Inspect phases
-for (i, segment) in enumerate(sat.history)
-    println("Segment $i: $(segment.name)")
-    t_start = segment.times[1]
-    t_end = segment.times[end]
-    println("  Duration: $(t_end - t_start)")
+Read them, but do not change them: the history keeps its own account of what each segment covers,
+and a change made around it is not seen. Record through `record!` and `push_segment!`.
+
+`state_at(segment, t)` evaluates one segment alone, ignoring the overlap setting.
+
+Segments may be in different coordinate systems, since a propagation can change its origin; read
+`segment.coordinate_system` before combining raw samples. `state_at` returns each state with its
+own.
+
+## Solver Iterations
+
+A trajectory solver records the trajectory of each iteration in `history.iterations` when asked,
+for diagnosing convergence or animating the solution. It is turned on at the solver:
+`solve_trajectory!(...; record_iterations = true)` in AstroSolve. Iterations are kept apart from
+the trajectory, and `state_at` and `coverage` never read them.
+
+```julia
+if !isempty(sat.history.iterations)
+    println("solver iterations: ", length(sat.history.iterations))
 end
 ```
 
-### Coordinate System Awareness
-
-<!-- doc-continue -->
-```julia
-# Segments may have different coordinate systems
-for segment in sat.history
-    origin = segment.coordinate_system.origin
-    axes = segment.coordinate_system.axes
-    println("Frame: $(origin.name) $(typeof(axes))")
-end
-```
-
-## Integration with Other Modules
-
-### Automatic Recording
-
-History is populated automatically:
-
-**AstroProp**: Creates new segment when `propagate!()` is called
-
-<!-- doc-continue -->
-```julia
-propagate!(prop, sat, StopAt(sat, PropDurationDays(), 0.5))
-# sat.history now contains propagation data
-```
-
-**AstroManeuvers**: Creates new segment at maneuver application
-
-<!-- doc-continue -->
-```julia
-maneuver!(sat, toi)
-# New segment created for post-maneuver trajectory
-```
-
-See respective module documentation for details on how they interact with history.
-
-## See Also
-
-- [Spacecraft Guide](spacecraft.md) - Spacecraft construction and fields
-- [AstroProp Documentation](https://genastro.github.io/Epicycle/AstroProp/dev/) - Orbit propagation
-- [AstroSolve Documentation](https://genastro.github.io/Epicycle/AstroSolve/dev/) - Trajectory optimization
-- [Reference](reference.md) - Complete API documentation
+To skip recording altogether, for example in a benchmark, set `save_history = false` on the
+spacecraft.

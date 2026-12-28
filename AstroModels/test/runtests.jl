@@ -89,6 +89,7 @@ Spacecraft: SC-001
   Total Mass = 1000.0 kg
   Drag = none
   SRP  = none
+  Transponders = none
   Save History = true
   CADModel: (no model)
 """
@@ -118,6 +119,58 @@ end
     @test_throws ArgumentError set_posvel!(sc, [1.0, 2.0, 3.0])
 end
 
+# The check is made on the form the spacecraft stores. A finite Cartesian state with no Keplerian
+# elements was stored as six NaN, and a parabolic one as an infinite semi-major axis, losing the
+# earlier state with only a warning.
+@testset "set_posvel! refuses a state the spacecraft cannot store, and leaves it unchanged" begin
+    kep = Spacecraft(state = KeplerianState(7000.0, 0.01, 0.5, 0.1, 0.2, 0.3), name = "KepSat")
+    before = copy(kep.state.state)
+    v_escape = sqrt(2 * earth.mu / 7000.0)
+    for x in ([7000.0, 0.0, 0.0, 0.0, 0.0, 0.0],        # zero speed
+              [7000.0, 0.0, 0.0, 7.5, 0.0, 0.0],        # purely radial velocity
+              [0.0, 0.0, 0.0, 0.0, 7.5, 0.0],           # zero position
+              [7000.0, 0.0, 0.0, 0.0, v_escape, 0.0])   # parabolic
+        e = with_logger(NullLogger()) do
+            try; set_posvel!(kep, x); nothing; catch e; e; end
+        end
+        @test e isa ArgumentError
+        @test occursin("KepSat stores Keplerian elements", e.msg) && occursin("unchanged", e.msg)
+        @test kep.state.state == before
+    end
+
+    cart = Spacecraft(state = CartesianState([7000.0, 300.0, 0.0, 0.0, 7.5, 0.03]))
+    for x in ([NaN, 0.0, 0.0, 0.0, 7.5, 0.0], [7000.0, 0.0, 0.0, 0.0, Inf, 0.0])
+        e = try; set_posvel!(cart, x); nothing; catch e; e; end
+        @test e isa ArgumentError && occursin("not finite", e.msg)
+        @test to_posvel(cart) == [7000.0, 300.0, 0.0, 0.0, 7.5, 0.03]
+    end
+end
+
+@testset "AstroModels — tracking_ids on a spacecraft and a station, one or several" begin
+    @test Spacecraft().tracking_ids == String[]
+    sc = Spacecraft(name = "MESSENGER", tracking_ids = 236)           # a DSN number, kept as text
+    @test sc.tracking_ids == ["236"]
+    @test occursin("Tracking IDs = 236", sprint(show, sc))
+    @test !occursin("Tracking IDs", sprint(show, Spacecraft()))
+    copied = deepcopy(sc)
+    @test copied.tracking_ids == ["236"] && copied.tracking_ids !== sc.tracking_ids
+    sc.tracking_ids = [1234, "2026-012A"]
+    @test sc.tracking_ids == ["1234", "2026-012A"]
+    @test_throws ArgumentError Spacecraft(tracking_ids = 1.5)
+    # Integers or text only, the same for one value and a vector, with a message that says so.
+    for bad in (236.0, [236.0], [nothing], nothing, true, [1234, :lageos])
+        msg = try Spacecraft(tracking_ids = bad); "" catch e; sprint(showerror, e) end
+        @test occursin("integers or text", msg)
+    end
+    @test Spacecraft(tracking_ids = "00236").tracking_ids == ["00236"]    # leading zeros, as text
+    @test Spacecraft(tracking_ids = [Int32(7), "", "x"]).tracking_ids == ["7", "x"]
+    @test_throws ArgumentError (sc.tracking_ids = 3.0)
+    @test_throws ArgumentError GroundStation(name = "X", tracking_ids = 1.0, body = earth, latitude = 0, longitude = 0, altitude = 0)
+    gs = GroundStation(name = "WS1", tracking_ids = 50, body = earth, latitude = 32.5, longitude = -106.6, altitude = 1.45)
+    @test gs.tracking_ids == ["50"]
+    @test GroundStation(name = "SG1", body = earth, latitude = 78.2, longitude = 15.4, altitude = 0.5).tracking_ids == String[]
+end
+
 @testset "AstroModels.Spacecraft deepcopy" begin
     pv0    = [7000.0, 300.0, 0.0, 0.0, 7.5, 0.03]
     state0 = CartesianState(pv0)
@@ -144,7 +197,7 @@ end
     set_posvel!(sc0, [7050.0, 0.0, 1.0, 0.0, 7.6, 0.0])
     @test to_posvel(sc0) == [7050.0, 0.0, 1.0, 0.0, 7.6, 0.0]
     @test to_posvel(sc1) == pv0
-    to_posvel(sc1) == to_posvel(sc0) == pv0
+    @test to_posvel(sc1) != to_posvel(sc0)
 
     # Test name mutation independence
     sc0.name = "SC-CHANGED"
@@ -402,5 +455,8 @@ include("runtests_spacecraft_history.jl")
 include("runtests_morestatetests.jl")
 include("runtests_mass.jl")
 include("test_correctness_ground_station.jl")
+include("test_correctness_model_slots.jl")
+include("test_correctness_history_evaluation.jl")
+include("test_correctness_audit_fixes.jl")
 
 nothing

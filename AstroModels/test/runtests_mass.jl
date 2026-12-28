@@ -88,6 +88,13 @@ end
     d = deepcopy(sc3)
     @test_logs AstroModels.notify_once!(d, :carried, "carried")
     @test getfield(d, :notified) !== getfield(sc3, :notified)
+
+    # A notice first raised after the copy: each is its own spacecraft, so each warns once (AM-23).
+    sc4 = _demo_sc()
+    d4 = deepcopy(sc4)
+    @test_logs (:warn, "new") AstroModels.notify_once!(sc4, :new, "new")
+    @test_logs (:warn, "new") AstroModels.notify_once!(d4, :new, "new")
+    @test_logs AstroModels.notify_once!(d4, :new, "new")
 end
 
 @testset "total_mass is differentiable" begin

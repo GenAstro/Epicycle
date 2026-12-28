@@ -20,6 +20,11 @@ struct CADModel
     file_path::String
     scale::Float64
     visible::Bool
+    function CADModel(file_path::String, scale::Float64, visible::Bool)
+        isfinite(scale) && scale > 0 || throw(ArgumentError("CADModel: scale must be finite and positive, got $scale"))
+        visible && isempty(file_path) && throw(ArgumentError("CADModel: visible=true requires a non-empty file_path"))
+        return new(file_path, scale, visible)
+    end
 end
 
 """
@@ -28,16 +33,6 @@ end
 Kwarg constructor with defaults for all fields.
 """
 function CADModel(; file_path::String="", scale::Real=1.0, visible::Bool=false)
-    # Validate scale is positive
-    if scale <= 0.0
-        throw(ArgumentError("CADModel: scale must be positive, got $scale"))
-    end
-    
-    # Validate that visible models have a file path
-    if visible && isempty(file_path)
-        throw(ArgumentError("CADModel: visible=true requires a non-empty file_path"))
-    end
-    
     return CADModel(file_path, Float64(scale), visible)
 end
 

@@ -155,32 +155,32 @@ end
 sc_ctx = Spacecraft()
 
 # Create Events with SolverVariables to test ordering unique variables
-sv3  = SolverVariable(calc=OrbitCalc(sc_ctx, TA()),                                             name="sv3")
-sv4  = SolverVariable(calc=ManeuverCalc(ImpulsiveManeuver(), sc_ctx, DeltaVVector()),           name="sv4")
-sv5  = SolverVariable(calc=OrbitCalc(sc_ctx, RAAN()),                                           name="sv5")
-sv6  = SolverVariable(calc=ManeuverCalc(ImpulsiveManeuver(), sc_ctx, DeltaVVector()),           name="sv6")
-sv7  = SolverVariable(calc=ManeuverCalc(ImpulsiveManeuver(), sc_ctx, DeltaVVector()),           name="sv7")
-sv8  = SolverVariable(calc=ManeuverCalc(ImpulsiveManeuver(), sc_ctx, DeltaVVector()),           name="sv8")
-sv9  = SolverVariable(calc=OrbitCalc(sc_ctx, TA()),                                         name="sv9")
+sv3  = SolverVariable(calc=Calc(true_anomaly, sc_ctx),                                             name="sv3")
+sv4  = SolverVariable(calc=Calc(delta_v, ImpulsiveManeuver()),           name="sv4")
+sv5  = SolverVariable(calc=Calc(raan, sc_ctx),                                           name="sv5")
+sv6  = SolverVariable(calc=Calc(delta_v, ImpulsiveManeuver()),           name="sv6")
+sv7  = SolverVariable(calc=Calc(delta_v, ImpulsiveManeuver()),           name="sv7")
+sv8  = SolverVariable(calc=Calc(delta_v, ImpulsiveManeuver()),           name="sv8")
+sv9  = SolverVariable(calc=Calc(true_anomaly, sc_ctx),                                         name="sv9")
 
-sv13 = SolverVariable(calc=ManeuverCalc(ImpulsiveManeuver(), sc_ctx, DeltaVVector()),           name="sv13")
-sv14 = SolverVariable(calc=ManeuverCalc(ImpulsiveManeuver(), sc_ctx, DeltaVVector()),           name="sv14")
-sv15 = SolverVariable(calc=ManeuverCalc(ImpulsiveManeuver(), sc_ctx, DeltaVVector()),           name="sv15")
-sv16 = SolverVariable(calc=ManeuverCalc(ImpulsiveManeuver(), sc_ctx, DeltaVVector()),           name="sv16")
+sv13 = SolverVariable(calc=Calc(delta_v, ImpulsiveManeuver()),           name="sv13")
+sv14 = SolverVariable(calc=Calc(delta_v, ImpulsiveManeuver()),           name="sv14")
+sv15 = SolverVariable(calc=Calc(delta_v, ImpulsiveManeuver()),           name="sv15")
+sv16 = SolverVariable(calc=Calc(delta_v, ImpulsiveManeuver()),           name="sv16")
 
-sv40 = SolverVariable(calc=ManeuverCalc(ImpulsiveManeuver(), sc_ctx, DeltaVVector()),           name="sv40")
-sv41 = SolverVariable(calc=ManeuverCalc(ImpulsiveManeuver(), sc_ctx, DeltaVVector()),           name="sv41")
-sv45 = SolverVariable(calc=ManeuverCalc(ImpulsiveManeuver(), sc_ctx, DeltaVVector()),           name="sv45")
-sv46 = SolverVariable(calc=ManeuverCalc(ImpulsiveManeuver(), sc_ctx, DeltaVVector()),           name="sv46")
-sv47 = SolverVariable(calc=ManeuverCalc(ImpulsiveManeuver(), sc_ctx, DeltaVVector()),           name="sv47")
+sv40 = SolverVariable(calc=Calc(delta_v, ImpulsiveManeuver()),           name="sv40")
+sv41 = SolverVariable(calc=Calc(delta_v, ImpulsiveManeuver()),           name="sv41")
+sv45 = SolverVariable(calc=Calc(delta_v, ImpulsiveManeuver()),           name="sv45")
+sv46 = SolverVariable(calc=Calc(delta_v, ImpulsiveManeuver()),           name="sv46")
+sv47 = SolverVariable(calc=Calc(delta_v, ImpulsiveManeuver()),           name="sv47")
 
-sv48 = SolverVariable(calc=ManeuverCalc(ImpulsiveManeuver(), sc_ctx, DeltaVVector()),           name="sv48")
-sv49 = SolverVariable(calc=ManeuverCalc(ImpulsiveManeuver(), sc_ctx, DeltaVVector()),           name="sv49")
-sv50 = SolverVariable(calc=ManeuverCalc(ImpulsiveManeuver(), sc_ctx, DeltaVVector()),           name="sv50")
+sv48 = SolverVariable(calc=Calc(delta_v, ImpulsiveManeuver()),           name="sv48")
+sv49 = SolverVariable(calc=Calc(delta_v, ImpulsiveManeuver()),           name="sv49")
+sv50 = SolverVariable(calc=Calc(delta_v, ImpulsiveManeuver()),           name="sv50")
 
-sv56 = SolverVariable(calc=ManeuverCalc(ImpulsiveManeuver(), sc_ctx, DeltaVVector()),           name="sv56")
-sv57 = SolverVariable(calc=ManeuverCalc(ImpulsiveManeuver(), sc_ctx, DeltaVVector()),           name="sv57")
-sv58 = SolverVariable(calc=ManeuverCalc(ImpulsiveManeuver(), sc_ctx, DeltaVVector()),           name="sv58")
+sv56 = SolverVariable(calc=Calc(delta_v, ImpulsiveManeuver()),           name="sv56")
+sv57 = SolverVariable(calc=Calc(delta_v, ImpulsiveManeuver()),           name="sv57")
+sv58 = SolverVariable(calc=Calc(delta_v, ImpulsiveManeuver()),           name="sv58")
 
 #=
 # Create Events with SolverVariables to test ordering unqique variables
@@ -287,9 +287,9 @@ end
             element1 = 0.1,
         )
         
-        # Define DeltaVVector of toi as a solver variable
+        # Define the delta-V of toi as a solver variable
         var_toi = SolverVariable(
-            calc = ManeuverCalc(toi, sat, DeltaVVector()),
+            calc = Calc(delta_v, toi),
             name = "toi",
             lower_bound = [-10.0, 0.0, 0.0],
             upper_bound = [10.0, 0.0, 0.0],
@@ -306,7 +306,7 @@ end
                           vars = [var_toi],
                           funcs = [])
         
-        fun_prop_apo() = propagate!(prop, sat, StopAt(sat, PosDotVel(), 0.0; direction=-1))
+        fun_prop_apo() = propagate!(prop, sat, StopAt(position_dot_velocity, sat; equals = 0.0, direction=-1))
         prop_event = Event(name = "Propagate to Apoapsis", 
                            event = fun_prop_apo,
                            funcs = [pos_con])
@@ -352,7 +352,7 @@ end
         )
         
         var_toi = SolverVariable(
-            calc = ManeuverCalc(toi, sat, DeltaVVector()),
+            calc = Calc(delta_v, toi),
             name = "toi",
             lower_bound = [-10.0, 0.0, 0.0],
             upper_bound = [10.0, 0.0, 0.0],
@@ -367,7 +367,7 @@ end
                           vars = [var_toi],
                           funcs = [])
         
-        fun_prop_apo() = propagate!(prop, sat, StopAt(sat, PosDotVel(), 0.0; direction=-1))
+        fun_prop_apo() = propagate!(prop, sat, StopAt(position_dot_velocity, sat; equals = 0.0, direction=-1))
         prop_event = Event(name = "Propagate to Apoapsis", 
                            event = fun_prop_apo,
                            funcs = [pos_con])
@@ -429,7 +429,7 @@ end
         )
         
         var_toi = SolverVariable(
-            calc = ManeuverCalc(toi, sat, DeltaVVector()),
+            calc = Calc(delta_v, toi),
             name = "default_test",
             lower_bound = [-5.0, 0.0, 0.0],
             upper_bound = [5.0, 0.0, 0.0],
@@ -444,7 +444,7 @@ end
                           vars = [var_toi],
                           funcs = [])
         
-        fun_prop_apo() = propagate!(prop, sat, StopAt(sat, PosDotVel(), 0.0; direction=-1))
+        fun_prop_apo() = propagate!(prop, sat, StopAt(position_dot_velocity, sat; equals = 0.0, direction=-1))
         prop_event = Event(name = "Propagate to Apoapsis", 
                            event = fun_prop_apo,
                            funcs = [pos_con])
@@ -478,7 +478,7 @@ end
         )
         
         var_toi = SolverVariable(
-            calc = ManeuverCalc(toi, sat, DeltaVVector()),
+            calc = Calc(delta_v, toi),
             name = "constraint_test",
             lower_bound = [-10.0, 0.0, 0.0],
             upper_bound = [10.0, 0.0, 0.0],
@@ -502,7 +502,7 @@ end
                           vars = [var_toi],
                           funcs = [])
         
-        fun_prop_apo() = propagate!(prop, sat, StopAt(sat, PosDotVel(), 0.0; direction=-1))
+        fun_prop_apo() = propagate!(prop, sat, StopAt(position_dot_velocity, sat; equals = 0.0, direction=-1))
         prop_event = Event(name = "Propagate to Apoapsis", 
                            event = fun_prop_apo,
                            funcs = [pos_con, sma_con])

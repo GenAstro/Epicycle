@@ -54,24 +54,22 @@ a = -μ · r / ‖r‖³
 end
 
 """
-    nbody_perts(t::Time, center::CelestialBody, pert_bodies::Tuple{Vararg{CelestialBody}}; jac::Bool=false)
+    compute_point_mass_gravity!(t, posvel, dy, center, pert_bodies;
+                               include_center = true, tol = 1e-12, params = nothing)
 
-Compute the gravitational acceleration on a central body due to a tuple of perturbing bodies using Newtonian point-mass gravity.
+Write the Cartesian state derivative for point-mass gravity into `dy`.
 
-# Arguments
-- `t::Time`: State epoch
-- `posvel::Vector`  Orbit state (position and velocity) 
-- `center::CelestialBody`: The central body of propagation
-- `pert_bodies::Tuple{Vararg{CelestialBody}}`: Tuple of perturbing celestial bodies (e.g., Moon, Sun)
-- `jac::Bool`: Optional keyword (default = `false`) to return the Jacobian of the perturbing acceleration with respect to the central body's position
-- `tol::Real`: Optional tolerance on singularity testing (default 1e-12)
+`posvel` holds position in km and velocity in km/s, relative to `center` in inertial axes.
+The first three entries of `dy` are the input velocity; the last three are acceleration in km/s².
+Each third-body contribution includes the spacecraft's direct acceleration and subtracts the
+central body's acceleration. Set `include_center = false` to omit the central gravity term.
+
+`tol` is the minimum permitted distance in km from the central body or a perturbing body;
+the default is 1e-12. A distance below it raises an error. `params` can supply a shared force
+context for ephemeris calculations. Body gravitational parameters must be in km³/s².
+
 # Returns
-- If `jac == false`: `a_pert::Vector{Float64}` — total perturbing acceleration
-- If `jac == true`: `(a_pert::Vector{Float64}, jacobian::Matrix{Float64})`
-
-# Notes
-- Requires `AstroUniverse.translate(from::CelestialBody, to::CelestialBody, t::Time)` to return the vector from `from` to `to` in inertial coordinates.
-- Units must be consistent with the gravitational parameters (`mu`) of the celestial bodies.
+`nothing`; the result is written into `dy`.
 """
 function compute_point_mass_gravity!(
     t::Time,
@@ -162,6 +160,7 @@ end
 # param_jac! — B = ∂f/∂p  (analytic registration via dispatch)
 # ---------------------------------------------------------------------------
 
+# With the tag alone, the μ is the central body's.
 function param_jac!(out::AbstractVector, m::PointMassGravity, ::Mu, t::Time,
                      y::AbstractVector, sc::Spacecraft)
     # Without the central term this force does not depend on the central body's μ.
@@ -169,6 +168,22 @@ function param_jac!(out::AbstractVector, m::PointMassGravity, ::Mu, t::Time,
     r̄ = y[1:3]
     out[4:6] .+= ForwardDiff.derivative(
         μ -> _gravity_accel(μ, r̄), m.central_body.mu)
+    return nothing
+end
+
+# Gravity does not depend on the spacecraft's mass.
+param_jac!(::AbstractVector, ::PointMassGravity, ::Mass, ::Time, ::AbstractVector, ::Spacecraft) = nothing
+
+# With the body, the μ is that body's: the central term, a perturber's direct and indirect terms, or
+# nothing for a body this force does not hold. Bodies are matched by identity, not by name, because
+# changing the μ of a separate object of the same name does not change this force.
+function _param_jac_of!(out::AbstractVector, m::PointMassGravity, body::CelestialBody, tag::Mu,
+                        t, y, sc, params)
+    body === m.central_body && return param_jac!(out, m, tag, t, y, sc)
+    any(b -> b === body, m.pert_bodies) || return nothing
+    r̄ₖ = force_position(params, m.central_body, body, t)
+    r̄ᵣ = r̄ₖ - SVector{3}(y[1], y[2], y[3])
+    out[4:6] .+= r̄ᵣ / norm(r̄ᵣ)^3 - r̄ₖ / norm(r̄ₖ)^3
     return nothing
 end
 

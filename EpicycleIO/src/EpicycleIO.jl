@@ -54,7 +54,8 @@ using AstroUniverse: sun, mercury, venus, earth, moon, mars, jupiter, saturn, ur
 using AstroRoutines: AbstractInterpolationMethod, Lagrange, Hermite, required_points, interpolate,
                      interpolate_with_derivative
 import SPICE
-using AstroModels: SpacecraftHistory
+import AstroModels: read_ephemeris
+using AstroModels: ephemeris_format, SpacecraftHistory, state_at, coverage, segments
 using AstroFrames: CoordinateSystem, Coordinate
 using AstroStates: CartesianState, to_vector
 using AstroEpochs: UTC
@@ -103,6 +104,7 @@ export OEM, STKEphemeris, SPK, EphemerisReadError
 include("schema.jl")
 include("shapes.jl")
 include("panels.jl")
+include("file_server.jl")
 include("server.jl")
 include("publish.jl")
 include("api.jl")

@@ -28,7 +28,7 @@ if ccall(:jl_generating_output, Cint, ()) == 1
             AstroProp.propagate!(prop, sc,
                 AstroProp.StopAt(sc, AstroProp.PropDurationDays(), 0.001))
             AstroProp.propagate!(prop, sc,
-                AstroProp.StopAt(sc, AstroCallbacks.PosDotVel(), 0.0; direction = 1))
+                AstroProp.StopAt(AstroCallbacks.position_dot_velocity, sc; equals = 0.0, direction = 1))
         end
     end
 end

@@ -7,6 +7,8 @@
 #   geodetic_to_body_fixed   analytic. The equator, the poles and the reference meridian have
 #                            closed-form positions on an ellipsoid, and altitude adds along the
 #                            ellipsoid normal.
+#   body_fixed_to_geodetic   the inverse: closed-form points and the poles, and round trips
+#                            through geodetic_to_body_fixed.
 #   get_state                analytic. A body-fixed station has zero body-fixed velocity, and an
 #                            inertial rotation keeps |r| and gives |v| = ω·ρ, with ρ the distance
 #                            from the spin axis, up to polar motion and length-of-day variation.
@@ -23,7 +25,7 @@ using AstroStates
 using AstroFrames
 using AstroUniverse
 using AstroModels
-using AstroModels: geodetic_to_body_fixed
+using AstroModels: geodetic_to_body_fixed, body_fixed_to_geodetic
 
 const _GS_EPOCH = Time("2020-06-01T00:00:00", UTC(), ISOT())
 
@@ -52,6 +54,30 @@ const _GS_EPOCH = Time("2020-06-01T00:00:00", UTC(), ISOT())
     @test atan(r[3], ρ) < deg2rad(45.0)                 # geocentric latitude is lower
 end
 
+@testset "GroundStation — body-fixed to geodetic, and a station given by position" begin
+    a = earth.equatorial_radius
+    b = a * (1 - earth.flattening)
+    # The closed-form points, and the poles, where the altitude is |z| − b.
+    @test all(body_fixed_to_geodetic(earth, [a + 2.5, 0, 0], Ellipsoid()) .≈ (0.0, 0.0, 2.5))
+    lat, _, h = body_fixed_to_geodetic(earth, [0, 0, -(b + 1.0)], Ellipsoid())
+    @test lat == -90.0
+    @test h ≈ 1.0 atol = 1e-9
+    # It inverts geodetic_to_body_fixed, from the deep sea to geostationary altitude.
+    for (φ, λ, alt) in ((35.4259, -116.8895, 1.0014), (-71.3, 170.0, -5.0), (89.9, 12.0, 0.3), (12.0, -179.9, 35786.0))
+        φ2, λ2, alt2 = body_fixed_to_geodetic(earth, geodetic_to_body_fixed(earth, φ, λ, alt, Ellipsoid()), Ellipsoid())
+        @test φ2 ≈ φ atol = 1e-11
+        @test λ2 ≈ λ atol = 1e-11
+        @test alt2 ≈ alt atol = 1e-9
+    end
+    # A station given by its catalogue position sits there.
+    r = [-2389.19709, 5043.29132, -3078.45895]
+    gs = GroundStation(name = "103", body = earth, position = r, min_elevation = 10.0)
+    @test geodetic_to_body_fixed(earth, gs.latitude, gs.longitude, gs.altitude, Ellipsoid()) ≈ r atol = 1e-9
+    @test_throws ArgumentError GroundStation(name = "x", body = earth, position = r, latitude = 0.0)
+    @test_throws ArgumentError GroundStation(name = "x", body = earth, latitude = 0.0, longitude = 0.0)
+    @test_throws ArgumentError GroundStation(name = "x", body = earth, position = [1.0, 2.0])
+end
+
 @testset "GroundStation — construction and validation" begin
     gs = GroundStation(name = "DSS-14", body = earth, latitude = 35, longitude = -117,
                        altitude = 1, min_elevation = 10)
@@ -73,6 +99,20 @@ end
                                              longitude = 0.0, altitude = 0.0, min_elevation = 90.0)
     @test_throws ArgumentError GroundStation(name = "x", body = earth, latitude = 0.0,
                                              longitude = 0.0, altitude = 0.0, min_elevation = -91.0)
+
+    # Near the surface only: no deeper than 1% of the body's equatorial radius, about 64 km for
+    # Earth. The center itself, where "up" is undefined, is refused with the rest.
+    limit = 0.01 * earth.equatorial_radius
+    msg = try GroundStation(name = "probe", body = earth, position = [0.0, 0.0, 0.0]); "" catch e; sprint(showerror, e) end
+    @test occursin("below the surface", msg) && occursin("1% of", msg)
+    @test_throws ArgumentError GroundStation(name = "x", body = earth, latitude = 0.0,
+                                             longitude = 0.0, altitude = -1.01 * limit)
+    @test GroundStation(name = "mine", body = earth, latitude = 0.0, longitude = 0.0,
+                        altitude = -0.99 * limit) isa GroundStation
+    @test GroundStation(name = "x", body = earth,
+                        position = [earth.equatorial_radius - 0.5 * limit, 0.0, 0.0]) isa GroundStation
+    @test_throws ArgumentError GroundStation(name = "x", body = earth,
+                                             position = [earth.equatorial_radius - 2 * limit, 0.0, 0.0])
 end
 
 @testset "GroundStation — state in body-fixed and inertial axes" begin

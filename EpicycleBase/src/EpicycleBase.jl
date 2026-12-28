@@ -14,7 +14,6 @@ module EpicycleBase
 
 export AbstractVar, AbstractState, AbstractControl, AbstractTime, AbstractParam
 export AbstractFun, AlgebraicFun
-export AbstractCalcVariable, AbstractOrbitVar, AbstractBodyVar, AbstractManeuverVar
 export AbstractOrbitStateType
 export AbstractPoint
 
@@ -24,7 +23,7 @@ export get_field, set_field!
 export state_jac!, param_jac!
 
 # Traits on quantity functions — see quantity_traits.jl.
-export label, set_quantity!, is_settable, is_cyclic, cycle, tag
+export label, set_quantity!, is_settable, cycle, tag
 export output_partial, has_output_partial
 
 """
@@ -133,79 +132,19 @@ true
 abstract type AlgebraicFun <: AbstractFun end
 
 """
-    AbstractCalcVariable
-
-`AbstractCalcVariable` is the common type for calculated orbit, body, and maneuver quantities.
-
-# Example
-```jldoctest
-isabstracttype(AbstractCalcVariable)
-
-# output
-true
-```
-"""
-abstract type AbstractCalcVariable end
-
-"""
-    AbstractOrbitVar <: AbstractCalcVariable
-
-`AbstractOrbitVar` identifies calculated orbit quantities.
-
-# Example
-```jldoctest
-AbstractOrbitVar <: AbstractCalcVariable
-
-# output
-true
-```
-"""
-abstract type AbstractOrbitVar    <: AbstractCalcVariable end
-
-"""
-    AbstractBodyVar <: AbstractCalcVariable 
-
-`AbstractBodyVar` identifies calculated celestial-body quantities.
-
-# Example
-```jldoctest
-AbstractBodyVar <: AbstractCalcVariable
-
-# output
-true
-```
-"""
-abstract type AbstractBodyVar     <: AbstractCalcVariable end
-
-"""
-    AbstractManeuverVar <: AbstractCalcVariable 
-
-`AbstractManeuverVar` identifies calculated maneuver quantities.
-
-# Example
-```jldoctest
-AbstractManeuverVar <: AbstractCalcVariable
-
-# output
-true
-```
-"""
-abstract type AbstractManeuverVar <: AbstractCalcVariable end
-
-"""
-    AbstractOrbitStateType <: AbstractOrbitVar
+    AbstractOrbitStateType
 
 `AbstractOrbitStateType` identifies orbital state representations such as Cartesian and Keplerian states.
 
 # Example
 ```jldoctest
-AbstractOrbitStateType <: AbstractOrbitVar
+isabstracttype(AbstractOrbitStateType)
 
 # output
 true
 ```
 """
-abstract type AbstractOrbitStateType <: AbstractOrbitVar end  
+abstract type AbstractOrbitStateType end
 
 """
     AbstractPoint

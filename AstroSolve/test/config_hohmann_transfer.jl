@@ -49,7 +49,7 @@ moi = ImpulsiveManeuver(
 
 # Define toi as a solver variable
 var_toi = SolverVariable(
-    calc = ManeuverCalc(toi, sat1, DeltaVVector()),
+    calc = Calc(delta_v, toi),
     name = "toi",
     lower_bound = [-1.0, -2.0, -3.0],
     upper_bound = [1.0, 2.0, 3.0],
@@ -59,7 +59,7 @@ var_toi = SolverVariable(
 
 # Define moi as a solver variable
 var_moi = SolverVariable(
-    calc = ManeuverCalc(moi, sat1, DeltaVVector()),
+    calc = Calc(delta_v, moi),
     name = "moi",
     lower_bound = [-4.0, -5.0, -6.0],
     upper_bound = [4.0, 5.0, 6.0],
@@ -82,7 +82,7 @@ toi_event = Event(name = "toi",
                   )
 
 # Create the prop to apopasis event
-prop_apo_fun() = propagate!(prop, sat1, StopAt(sat1, PosDotVel(), 0.0; direction = -1))
+prop_apo_fun() = propagate!(prop, sat1, StopAt(position_dot_velocity, sat1; equals = 0.0, direction = -1))
 prop_event = Event(name = "prop_apo", event = prop_apo_fun)
 
 # Create the TOI event. 

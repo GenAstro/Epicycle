@@ -209,7 +209,7 @@ participants, and each observation carries its own statistical uncertainty. Trac
 simulated from a reference trajectory or read from CCSDS Tracking Data Messages in keyword-value
 notation. The same format can be written for exchange with other systems.
 
-Batch least squares processes an entire tracking arc and iterates to convergence. Sequential
+Batch least squares processes an entire tracking arc and iterates to convergence. EKF
 estimation uses an extended Kalman filter with UDU-factorized covariance, followed optionally by a
 Rauch-Tung-Striebel smoother. The smoother uses observations from the full arc to improve estimates
 at earlier epochs, and the complete forward and backward pass may be repeated for nonlinear

@@ -650,7 +650,7 @@ function _oem_check_segments!(p::_OEMParser)
         cs = something(cur.useable_start, cur.start_time)
         if _seconds(pe, cs) < 0
             _fixed!(p.d, 0, "segments", "segments $(k - 1) and $k overlap in their usable spans; " *
-                    "§5.2.4.4 allows only a shared endpoint. Where both cover a time, choose with overlap = :earlier or :later.")
+                    "§5.2.4.4 allows only a shared endpoint. Where both cover a time, choose with the history's overlap setting, :oldest or :newest.")
         end
     end
 end

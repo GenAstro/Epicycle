@@ -27,6 +27,9 @@ include("examples.jl")
 using .Examples: example_names, example_path, example_source, list_examples,
                  run_example
 
+# A fit's residuals on the dashboard: AstroSolve names plot_residuals, EpicycleIO draws.
+include("residual_plots.jl")
+
 # Re-export the packages a script needs alongside Epicycle. The four OrdinaryDiffEq solver
 # packages hold every integrator named anywhere in Epicycle (Vern9, Vern7, Tsit5, DP8, RK4);
 # SciMLBase supplies ODEProblem and the callbacks, and CommonSolve supplies `solve`.
@@ -42,11 +45,11 @@ using .Examples: example_names, example_path, example_source, list_examples,
 @reexport using NLsolve
 @reexport using SPICE
 
-# AstroSolve and CommonSolve both export solve!. Re-exporting both leaves the name ambiguous, and
-# a script that calls solve! gets an UndefVarError naming two packages. In Epicycle it means the
-# solver's, so the umbrella says which.
-using AstroSolve: solve!
-export solve!
+# AstroSolve and CommonSolve both export solve! and step!. Re-exporting both leaves the names
+# ambiguous, and a script that calls solve! gets an UndefVarError naming two packages. In Epicycle
+# they mean the solver's and the filter's, so the umbrella says which.
+using AstroSolve: solve!, step!
+export solve!, step!
 
 # Drawing is EpicycleIO's: Plotly for data and Cesium for 3D through `orbitview`. It loads with
 # the umbrella, because a mission design system whose graphics have to be asked for separately is

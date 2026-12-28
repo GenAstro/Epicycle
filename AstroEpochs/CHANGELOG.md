@@ -21,7 +21,7 @@
 - `isot(t; digits)`, a timestamp with 0–12 decimal places in the seconds field. Extra displayed digits do not guarantee extra accuracy.
 - `tai_minus_utc(t)` and `tdb_minus_tt(t[, position])`, the offsets between scales.
 - `<`, `isless`, `sort`, `minimum`, `maximum`, and `isapprox` with a tolerance in seconds.
-- `t .+ offsets`, since a time is one value in a broadcast.
+- `t .+ offsets`, since a time is one value in a broadcast, and `times(start, stop; every)`, steps from one time to another.
 - `Time` from any string type.
 
 ### Fixed

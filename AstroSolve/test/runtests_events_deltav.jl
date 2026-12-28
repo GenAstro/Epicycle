@@ -35,13 +35,13 @@ using AstroSolve: apply_event
         element3 = 0.3
     )
     var_toi = SolverVariable(
-        calc = ManeuverCalc(toi_event, sat1_reset, DeltaVVector()),
+        calc = Calc(delta_v, toi_event),
         name = "toi", 
         lower_bound = [-1.0, 0.0, 0.0], 
         upper_bound = [1.0, 0.0, 0.0])
 
     apply_toi = Event(event = () -> maneuver!(sat1_reset, toi_event), vars = [var_toi])
-    prop_to_moi() = propagate!(prop1, sat1_reset, StopAt(sat1_reset, PosDotVel(), 0.0; direction = -1))
+    prop_to_moi() = propagate!(prop1, sat1_reset, StopAt(position_dot_velocity, sat1_reset; equals = 0.0, direction = -1))
     prop_moi = Event(event = prop_to_moi)
 
     # Apply maneuver and propagate using event infrastructure
@@ -52,7 +52,7 @@ using AstroSolve: apply_event
 
     # --- Independent computation ---
     maneuver!(sat2_reset, toi_event)
-    propagate!(prop2, sat2_reset, StopAt(sat2_reset, PosDotVel(), 0.0; direction = -1))
+    propagate!(prop2, sat2_reset, StopAt(position_dot_velocity, sat2_reset; equals = 0.0, direction = -1))
     truth_result = copy(to_posvel(sat2_reset))
 
     # --- Compare results ---

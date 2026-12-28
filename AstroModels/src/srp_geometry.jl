@@ -8,6 +8,10 @@
 data a solar-radiation-pressure force reads from a spacecraft. `SphericalSRP`
 provides the isotropic model; other fidelity levels use additional concrete subtypes.
 
+A subtype with an estimable reflectivity coefficient implements `srp_coefficient(g)` and
+`AstroModels.with_srp_coefficient(g, c)`, which returns a copy of `g` with coefficient
+`c`, so that [`srp_coefficient!`](@ref) and `Vary(srp_coefficient, sc)` apply to it.
+
 # Example
 ```jldoctest
 SphericalSRP(c_r = 1.8, srp_area = 10.0) isa AbstractSRPGeometry
@@ -39,8 +43,14 @@ struct SphericalSRP{T<:Real} <: AbstractSRPGeometry
     srp_area::T
 end
 
-SphericalSRP(; c_r::Real, srp_area::Real) =
-    SphericalSRP(promote(float(c_r), float(srp_area))...)
+# The coefficient is only required to be finite, since an estimator's iterate can pass through
+# values no spacecraft has.
+function SphericalSRP(; c_r::Real, srp_area::Real)
+    isfinite(c_r) || throw(ArgumentError("SphericalSRP: c_r must be finite; got $c_r"))
+    isfinite(srp_area) && srp_area > 0 || throw(ArgumentError(
+        "SphericalSRP: srp_area is an area in m² and must be finite and positive; got $srp_area"))
+    return SphericalSRP(promote(float(c_r), float(srp_area))...)
+end
 
 Base.show(io::IO, g::SphericalSRP) =
     print(io, "SphericalSRP(c_r = ", g.c_r, ", srp_area = ", g.srp_area, " m²)")

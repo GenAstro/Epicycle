@@ -8,7 +8,7 @@ Epicycle is an application and package ecosystem for space mission design and na
 
 AstroCallbacks provides a common interface for reading and writing spacecraft, maneuver, and celestial-body quantities. AstroProp uses these quantities for stopping conditions, AstroSolve uses them for variables and constraints, and reporting tools use them for columns and plots.
 
-A quantity is a function of a subject, such as `semi_major_axis(sat)`, and frame-dependent quantities accept a coordinate system after the subject, as in `inclination(sat, EarthMJ2000Ec)`. The older Calc structs (`OrbitCalc`, `BodyCalc`, `ManeuverCalc`) are still accepted and will be deprecated in a future release. The documentation covers both.
+A quantity is a function of a subject, such as `semi_major_axis(sat)`, and frame-dependent quantities accept a coordinate system after the subject, as in `inclination(sat, EarthMJ2000Ec)`.
 
 ## Installation
 

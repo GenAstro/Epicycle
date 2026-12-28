@@ -28,7 +28,7 @@ end
 @testset "SolverVariable show prints fields" begin
     sat = make_sat()
     man = make_impulse()
-    calc = ManeuverCalc(man, sat, DeltaVVector())
+    calc = Calc(delta_v, man)
     sv = SolverVariable(calc=calc, lower_bound=[-1.0,-1.0,-1.0], upper_bound=[1.0,1.0,1.0], shift=[0,0,0], scale=[1,1,1], name="dv")
     io = IOBuffer()
     show(io, sv)
@@ -41,8 +41,8 @@ end
 @testset "set_sol_var error for non-settable calc" begin
     sat = make_sat()
     man = make_impulse()
-    calc = ManeuverCalc(sat, man, DeltaVMag())
-    sv = SolverVariable(calc=calc, name="dv_mag")
+    calc = Calc(position_dot_velocity, sat)
+    sv = SolverVariable(calc=calc, name="r_dot_v")
     @test_throws ArgumentError set_sol_var(sv, [42.0])
 end
 

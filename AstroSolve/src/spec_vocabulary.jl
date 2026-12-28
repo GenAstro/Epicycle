@@ -1475,15 +1475,14 @@ _est(m) = getfield(AstroSolve, m)
 # =============================================================================
 # One solve verb
 #
-# Seven verbs said the same thing and differed only in which subsystem you had
-# reached for: solve!, solve_trajectory!, solve_trajectory_oc!,
-# solve_batch_ls!, run_iterated_rts!, and init_ekf plus a loop. Which one you
-# needed depended on the transcription — the exact thing the vocabulary exists
-# to stop mattering.
+# Several verbs said the same thing and differed only in which subsystem you had
+# reached for: solve!, solve_trajectory!, solve_trajectory_oc!, and the
+# estimators' own entry points. Which one you needed depended on the
+# transcription — the exact thing the vocabulary exists to stop mattering.
 #
 #     solve!(seq;               method = Optimize(max_iter = 500))
-#     solve!(problem, tracking; method = Batch(n_iters = 15))
-#     solve!(problem, tracking; method = Sequential(smoother = RTS()))
+#     solve!(problem, tracking; method = Batch(iterations = 15))
+#     solve!(problem, tracking; method = EKF(smoother = RTS()))
 #
 # The method says how. The subject carries its own variables. The names avoid
 # IPOPT, BatchLeastSquares and ExtendedKalmanFilter, which are already taken by
@@ -1538,69 +1537,177 @@ Optimize(; max_iter = 500, tol = 1e-6, print_level = nothing, derivatives = :use
              Dict{String,Any}(extra))
 
 """
-    Batch(; n_iters = 15, tol = 1e-9, verbose = false)
+    Batch(; iterations = 15, editing = nothing, abs_tol = 1e-3, rel_tol = 1e-4, max_divergences = 3,
+            reset_best = false, print_status = true, report = nothing, plot_residuals = false)
 
-Batch least squares: every observation is processed at once and the fit is iterated to convergence.
-Passed as `solve!(problem, records; method = Batch(...))`.
+Batch least squares: every observation is processed at once and the fit is iterated to
+convergence. Passed as `solve!(problem, observations; method = Batch(...))`. Any number of spacecraft,
+with the problem's events along the way; every `Vary` with a tag is estimated, and its covariance
+is the a priori.
+
+Convergence and editing are GTDS's, as GMAT implements them, with GMAT's defaults. The weighted
+RMS pools the residuals over their sigma and, with a prior, the a priori misfit as one more record.
 
 # Fields
-- `n_iters::Int`: the maximum number of least-squares iterations.
-- `tol::Float64`: the convergence tolerance on the iteration.
-- `verbose::Bool`: prints per-iteration progress.
+- `iterations::Int`: the most iterations run.
+- `editing`: an [`Editor`](@ref), whose rules select the records and whose `statistical` test is
+  one of the following; a [`SigmaEdit`](@ref); a number for `SigmaEdit(multiplier = k)`; or
+  `nothing` to keep every record.
+- `abs_tol::Float64`: an iteration whose weighted RMS is at or below this has converged.
+- `rel_tol::Float64`: an iteration whose predicted RMS is within this fraction of the best RMS so
+  far has converged.
+- `max_divergences::Int`: this many iterations in a row with a rising RMS stop the fit.
+- `reset_best::Bool`: a diverging iteration's RMS becomes the best RMS for the next test.
+- `print_status::Bool`: prints a block as each iteration finishes: its time, the weighted RMS and
+  the RMS it predicts for the next, the largest correction, the records used of each type with
+  their RMS and mean, and the records left out by reason.
+- `report::Union{Nothing,String}`: a file to write the full report to as the fit runs, a name in
+  the current folder or a path: the setup, then for each iteration every record with its observed
+  and computed values and residual, the summaries by link and measurement type, and the estimate,
+  and at the end the covariance and correlation. `nothing` writes none.
+- `plot_residuals::Bool`: draws the residuals on the EpicycleIO dashboard as each iteration
+  finishes, as [`plot_residuals`](@ref) draws them. Needs `using Epicycle`, which loads the dashboard.
 
 # Example
 ```julia
-Batch(n_iters = 10, tol = 1e-9)
+Batch(iterations = 10, editing = 3.0)
 ```
 """
 struct Batch
-    n_iters ::Int
-    tol     ::Float64
-    verbose ::Bool
+    iterations      ::Int
+    editing         ::Any
+    abs_tol         ::Float64
+    rel_tol         ::Float64
+    max_divergences ::Int
+    reset_best      ::Bool
+    print_status    ::Bool
+    report          ::Union{Nothing,String}
+    plot_residuals  ::Bool
 end
-Batch(; n_iters = 15, tol = 1e-9, verbose = false) = Batch(n_iters, tol, verbose)
+Batch(; iterations = 15, editing = nothing, abs_tol = 1e-3, rel_tol = 1e-4, max_divergences = 3,
+        reset_best = false, print_status = true, report = nothing, plot_residuals = false) =
+    Batch(iterations, editing, abs_tol, rel_tol, max_divergences, reset_best, print_status, report, plot_residuals)
+
+"""
+    SRIF(; iterations = 15, editing = nothing, abs_tol = 1e-3, rel_tol = 1e-4, max_divergences = 3,
+           reset_best = false, print_status = true, report = nothing, plot_residuals = false)
+
+Bierman's epoch-state square root information filter and smoother, iterated to convergence.
+Passed as `solve!(problem, observations; method = SRIF(...))`, and it takes the same settings as
+[`Batch`](@ref), which it extends with stochastic parameters.
+
+A quantity held constant over intervals, such as an empirical acceleration, and given
+`process_noise = GaussMarkov(time_constant = τ)` on its `Vary` is stochastic: each interval's value is correlated
+with the previous one's through the Gauss-Markov model. The filter processes the observations in time
+order and, at the start of each interval, maps the finished interval's effect into the epoch state
+and replaces it with the next, so the filter carries one interval at a time. The smoother then
+recovers every interval's value and the epoch state, with their covariance. Each iteration
+integrates the trajectory from the smoothed estimate, every interval included, and convergence and
+editing are tested as they are in `Batch`.
+
+With no stochastic quantity, SRIF gives Batch's solution, found by Householder triangularization
+of the data rather than from the normal equations.
+
+# Fields
+- `iterations::Int`: the most iterations run.
+- `editing`: an [`Editor`](@ref), whose rules select the records and whose `statistical` test is
+  one of the following; a [`SigmaEdit`](@ref); a number for `SigmaEdit(multiplier = k)`; or
+  `nothing` to keep every record.
+- `abs_tol::Float64`: an iteration whose weighted RMS is at or below this has converged.
+- `rel_tol::Float64`: an iteration whose predicted RMS is within this fraction of the best RMS so
+  far has converged.
+- `max_divergences::Int`: this many iterations in a row with a rising RMS stop the fit.
+- `reset_best::Bool`: a diverging iteration's RMS becomes the best RMS for the next test.
+- `print_status::Bool`: prints a block as each iteration finishes, as `Batch` does.
+- `report::Union{Nothing,String}`: a file to write the full report to as the fit runs, as `Batch`
+  does.
+- `plot_residuals::Bool`: draws the residuals as each iteration finishes, as `Batch` does.
+
+# Example
+```julia
+SRIF(iterations = 10, editing = SigmaEdit(initial = 1e4))
+```
+"""
+struct SRIF
+    iterations      ::Int
+    editing         ::Any
+    abs_tol         ::Float64
+    rel_tol         ::Float64
+    max_divergences ::Int
+    reset_best      ::Bool
+    print_status    ::Bool
+    report          ::Union{Nothing,String}
+    plot_residuals  ::Bool
+end
+SRIF(; iterations = 15, editing = nothing, abs_tol = 1e-3, rel_tol = 1e-4, max_divergences = 3,
+       reset_best = false, print_status = true, report = nothing, plot_residuals = false) =
+    SRIF(iterations, editing, abs_tol, rel_tol, max_divergences, reset_best, print_status, report, plot_residuals)
 
 """
     RTS()
 
 The Rauch-Tung-Striebel smoother, a backward pass over an arc a filter has already run forward.
-Passed to [`Sequential`](@ref) as `smoother = RTS()`, and it revisits each epoch with everything the
+Passed to [`EKF`](@ref) as `smoother = RTS()`, and it revisits each epoch with everything the
 filter learned afterwards, so the smoothed estimate at an early epoch uses later data.
 
 # Example
 <!-- doc-fragment -->
 ```julia
-Sequential(iterations = 1, smoother = RTS())
+EKF(iterations = 1, smoother = RTS())
 ```
 """
 struct RTS end
 
 """
-    Sequential(; iterations = 5, tol = 1e-6, step_size = 1.0, smoother = nothing)
+    EKF(; iterations = 1, editing = nothing, smoother = nothing, tol = 1e-2, print_status = true, report = nothing, plot_residuals = false)
 
-An extended Kalman filter: observations are processed one at a time, in order. Passed as
-`solve!(problem, records; method = Sequential(...))`.
+An extended Kalman filter: the observations are processed one at a time in time order, each one
+carrying the estimate and its covariance to the observation's epoch and updating on it. Observations at one
+time tag are all linearized about the same state, the updates folded in when the filter moves on,
+so their order does not matter (Carpenter and D'Souza, Navigation Filter Best Practices, 2018,
+Algorithm 3.1). The covariance is carried in UDUᵀ factors. Passed as
+`solve!(problem, observations; method = EKF(...))`, which returns a [`FilterFit`](@ref).
 
-# Fields
-- `iterations::Int`: how many times the filter is re-run over the arc, each pass starting from the
-  last pass's estimate.
-- `tol::Float64`: the convergence tolerance across those passes.
-- `step_size::Float64`: scales the state update applied at each measurement.
-- `smoother`: [`RTS`](@ref) to add a backward smoothing pass, or `nothing` for the filter alone.
+Every variable needs a `covariance` on its `Vary`, since a filter starts from a prior, and may
+carry `process_noise`. After the filter alone the spacecraft hold the estimate at the last observation,
+and their epoch moves there. With `smoother = RTS()` the Rauch-Tung-Striebel smoother runs back
+over the arc and the spacecraft hold the smoothed estimate at their epoch.
+
+# Keywords
+- `iterations`: with a smoother, how many times the filter is run again from the smoothed epoch
+  estimate. Each pass linearizes the whole arc afresh, which a poor first guess needs.
+- `editing`: `k` to skip a record whose prefit residual exceeds `k` times its innovation sigma,
+  the square root of H P Hᵀ + σ²; an [`Editor`](@ref) with rules that select the records and
+  `statistical = k`; or `nothing` to keep every record. This is the filter's test and not the
+  batch one, so a `SigmaEdit` is refused here.
+- `smoother`: [`RTS`](@ref), or `nothing` for the filter alone.
+- `tol`: the passes stop when no element of the smoothed epoch estimate moves by more than this
+  many of its own sigmas from the pass before.
+- `print_status`: print the filter's progress every 15 seconds and at the last record (records
+  done, the data time, elapsed time and time left, the innovation RMS in sigmas, edits, and the
+  position and velocity sigmas), the smoother's time, and a line per pass.
+- `report`: a file to write the full report to as the filter runs, a name in the current folder or
+  a path: the setup, then for each pass every record's residual before its update and the
+  summaries by link and measurement type, and at the end the estimate, covariance and correlation.
+- `plot_residuals`: draw the residuals on the EpicycleIO dashboard as the filter runs, redrawn every
+  15 seconds and after each pass, as [`plot_residuals`](@ref) draws them. Needs `using Epicycle`.
 
 # Example
 ```julia
-Sequential(iterations = 1, smoother = RTS())
+EKF(editing = 3.0, smoother = RTS())
 ```
 """
-struct Sequential
+struct EKF
     iterations ::Int
-    tol        ::Float64
-    step_size  ::Float64
+    editing    ::Any
     smoother   ::Any
+    tol        ::Float64
+    print_status ::Bool
+    report       ::Union{Nothing,String}
+    plot_residuals ::Bool
 end
-Sequential(; iterations = 5, tol = 1e-6, step_size = 1.0, smoother = nothing) =
-    Sequential(iterations, tol, step_size, smoother)
+EKF(; iterations = 1, editing = nothing, smoother = nothing, tol = 1e-2, print_status = true, report = nothing, plot_residuals = false) =
+    EKF(iterations, editing, smoother, tol, print_status, report, plot_residuals)
 
 """A log path no other solve in this session will ask for.
 
@@ -1856,56 +1963,6 @@ function solve!(seq::Sequence; method::Optimize = Optimize())
         return solve_trajectory!(seq, _nlp_options(method))
     end
     return solve_trajectory_oc!(seq, _nlp_options(method))
-end
-
-"""
-    solve!(problem, data; method = Batch())
-
-Estimate, from a tracking file or already-parsed records. The problem carries
-what is being solved for, so the call says only how.
-
-`data` is either a [`TrackingDataFile`](@ref), which is read here, or a vector of
-[`ObservationRecord`](@ref) already in hand.
-
-# Returns
-The fit. `fit.X_hat` is the estimated state and `fit.sigma` its formal standard deviations, and a
-`Sequential` fit also carries `fit.ekf.records`, one per observation, holding the prefit and postfit
-residuals in the order the filter processed them.
-
-Throws an `ArgumentError` when the problem's `solve_for` list is empty, since there is then nothing
-to estimate.
-
-# Example
-```julia
-fit = solve!(problem, records; method = Batch(n_iters = 10, tol = 1e-9))
-```
-"""
-function solve!(problem, data; method = Batch())
-    BLS = _est(:BatchLeastSquares)
-    EKF = _est(:ExtendedKalmanFilter)
-    # solve_for is Vector{Any} so a problem can hold variables of any
-    # kind; the estimators dispatch on element type, so narrow it here.
-    vars = identity.(problem.solve_for)
-    isempty(vars) && throw(ArgumentError(
-        "solve!: nothing to estimate — give the problem `solve_for = [Vary(...)]`."))
-    # A tracking data file is read here, so a script can pass the file it was given.
-    TDIO = _est(:TrackingDataIO)
-    data isa TDIO.TrackingDataFile && (data = first(TDIO.read_records(data)))
-
-    if method isa Batch
-        return BLS.solve_batch_ls!(vars, data; model = problem,
-                                   n_iters = method.n_iters, tol = method.tol,
-                                   verbose = method.verbose)
-    elseif method isa Sequential
-        method.smoother === nothing &&
-            return EKF.run_ekf!(vars, data; model = problem)
-        return EKF.run_iterated_rts!(vars, data; model = problem,
-                                     max_iters = method.iterations,
-                                     tol = method.tol,
-                                     step_size = method.step_size,
-                                     verbose = false)
-    end
-    throw(ArgumentError("solve!: unknown method $(typeof(method))"))
 end
 
 push!(_INIT_HOOKS, drain_links!)

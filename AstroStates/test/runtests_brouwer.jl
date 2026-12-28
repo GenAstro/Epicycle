@@ -256,6 +256,73 @@ end
     end
 end
 
+@testset "BROU differentiability where an angle is exactly zero [SR-AD-1]" begin
+    # Periapsis on the node, the node on the x axis, or the spacecraft at periapsis is an ordinary
+    # state, and the derivatives there are finite. Reducing an angle to [0, 2π) once gave them NaN:
+    # ForwardDiff differentiates `mod(x, 2π)` as NaN at x = 0. The finite differences wrap the
+    # angle outputs, which step across 0 and 2π here.
+    fd_jac(f, x; h=1e-6) = hcat([begin
+            d = f(x .+ h .* ((1:6) .== k)) .- f(x .- h .* ((1:6) .== k))
+            d[3:6] .= _wrappi.(d[3:6])
+            d ./ (2h)
+        end for k in 1:6]...)
+    for v in ([7100.0, 0.02, deg2rad(50.0), 0.0, 0.0, 0.0],
+              [7100.0, 0.02, deg2rad(50.0), deg2rad(80.0), 0.0, deg2rad(120.0)],
+              [7100.0, 0.02, deg2rad(50.0), deg2rad(80.0), deg2rad(40.0), 0.0])
+        for (f, tol) in ((m -> brouwer_mean_long_to_kep(m, _BROU_MU), 1e-4),
+                         (m -> brouwer_mean_short_to_kep(m, _BROU_MU), 1e-4),
+                         (o -> kep_to_brouwer_mean_long(o, _BROU_MU), 1e-3),
+                         (o -> kep_to_brouwer_mean_short(o, _BROU_MU), 1e-3))
+            J = ForwardDiff.jacobian(f, v)
+            @test all(isfinite, J)
+            @test maximum(abs.(J .- fd_jac(f, v))) < tol
+        end
+    end
+end
+
+@testset "BROU values are the same with dual numbers at a zero anomaly [SR-AD-1]" begin
+    # At a mean anomaly of exactly 0, dual numbers once returned a true anomaly of 2π, and the
+    # formulas that subtract the two moved the osculating argument of periapsis by 0.25°.
+    for v in ([7100.0, 0.02, deg2rad(50.0), 0.0, 0.0, 0.0],
+              [7100.0, 0.02, deg2rad(50.0), deg2rad(80.0), deg2rad(40.0), 0.0])
+        for f in (m -> brouwer_mean_long_to_kep(m, _BROU_MU), m -> brouwer_mean_short_to_kep(m, _BROU_MU),
+                  o -> kep_to_brouwer_mean_long(o, _BROU_MU), o -> kep_to_brouwer_mean_short(o, _BROU_MU))
+            plain = f(v)
+            # one derivative per input, as a Jacobian seeds them
+            seeded = [ForwardDiff.Dual(v[k], ntuple(j -> j == k ? 1.0 : 0.0, 6)...) for k in 1:6]
+            dual   = ForwardDiff.value.(f(seeded))
+            @test maximum(_angd.(dual[3:6], plain[3:6])) < 1e-12
+            @test dual[1] ≈ plain[1] rtol = 1e-14
+        end
+    end
+end
+
+@testset "BROU mean semi-major axis is differentiable at periapsis on the x axis [SR-AD-1]" begin
+    # A common starting state: periapsis on the x axis, the node on it too. Its derivatives were
+    # all NaN.
+    x = [7000.0, 0.0, 0.0, 0.0, 7.5, 1.0]
+    f(y) = BrouwerMeanLongState(CartesianState(y), _BROU_MU).sma
+    g = ForwardDiff.gradient(f, x)
+    h = 1e-6
+    fd = [(f(x .+ h .* ((1:6) .== k)) - f(x .- h .* ((1:6) .== k))) / (2h) for k in 1:6]
+    @test all(isfinite, g)
+    @test maximum(abs.(g .- fd)) < 1e-2 * maximum(abs.(fd))
+end
+
+@testset "angle reduction keeps a derivative of 1 [SR-AD-1]" begin
+    for x in (0.0, -0.0, 2π, -2π, 1e-300, -1e-17, 3.0, 7.0, -4.0)
+        y = AstroStates._mod_2pi(x)
+        @test 0 <= y < 2π
+        @test _angd(y, x) < 1e-15
+        @test ForwardDiff.derivative(AstroStates._mod_2pi, x) == 1.0
+        w = AstroStates._wrap_pi(x)
+        @test -π <= w <= π
+        @test _angd(w, x) < 1e-15
+        @test ForwardDiff.derivative(AstroStates._wrap_pi, x) == 1.0
+    end
+    @test AstroStates._wrap_pi(2π - 1e-12) ≈ -1e-12 atol = 1e-15
+end
+
 # ---------------------------------------------------------------------------
 # TIER-2 INDEPENDENT TRUTH (GMAT). osc/long/short in DEGREES from GMAT DefaultSC.
 # ---------------------------------------------------------------------------

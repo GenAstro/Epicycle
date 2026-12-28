@@ -44,11 +44,11 @@ _kep(sat, cs) = [element(KeplerianState, sat, cs, f) for f in (:sma, :ecc, :inc,
     @test is_settable(sat, state)
 end
 
-@testset "set_calc! writes through the bridge, with the reader's own arguments" begin
+@testset "set_quantity! writes through a Calc, with the reader's own arguments" begin
     sat = _w_sat()
     c   = Calc(state, sat)
     x   = [6900.0, 0.0, 0.0, 0.0, 7.6, 0.0]
-    set_calc!(c, x)
+    set_quantity!(c; to = x)
     @test c() ≈ x
 end
 
@@ -61,6 +61,17 @@ end
     @test after[1] ≈ 8000.0 rtol = 1e-12
     @test after[2:6] ≈ before[2:6] rtol = 1e-10
     @test frame_of(sat) === EarthMJ2000Eq          # stored where it was
+end
+
+# A misspelled element read as a raw FieldError, and a write replaced nothing and returned normally.
+@testset "an element the representation does not have is refused" begin
+    sat = _w_sat(); x0 = copy(state(sat))
+    for call in (() -> element(KeplerianState, sat, EarthMJ2000Eq, :typo),
+                 () -> set_element!(KeplerianState, sat, EarthMJ2000Eq, :typo; to = 8000.0))
+        e = try; call(); nothing; catch e; e; end
+        @test e isa ArgumentError && e.msg == "KeplerianState has no element `typo`."
+    end
+    @test state(sat) == x0
 end
 
 @testset "set_element! in another frame holds the rest there, and stores in the own frame" begin
@@ -138,7 +149,7 @@ end
 
     # And a solver writes it through a Calc with the reader's own arguments.
     c = Calc(semi_major_axis, a, EarthMJ2000Ec)
-    set_calc!(c, 7600.0)
+    set_quantity!(c; to = 7600.0)
     @test c() ≈ 7600.0 rtol = 1e-10
 end
 
@@ -218,7 +229,7 @@ end
 
 _leo() = Spacecraft(CartesianState(KeplerianState(7000.0, 0.01, 0.9, 0.3, 0.2, 0.1), 398600.4418),
                     _W_EPOCH; coord_sys = EarthMJ2000Eq)
-_mean(sat) = [element(BrouwerMeanLongState, sat, EarthMJ2000Eq, f)
+_mean(sat) = [element(BrouwerMeanLongState, sat, AstroCallbacks._brouwer_frame(), f)
               for f in (:sma, :ecc, :inc, :raan, :aop, :ma)]
 
 @testset "mean_long_sma! writes the mean semi-major axis and holds the other mean elements" begin
@@ -282,6 +293,32 @@ end
     @test state(sat) == x0
 end
 
+# A magnitude setter scales its own vector. It went through the spherical state, whose velocity
+# angles are NaN for a zero velocity, so a position write failed on a vector it does not touch.
+@testset "a magnitude setter works when the other vector is zero" begin
+    still = Spacecraft(CartesianState([7000.0, 0.0, 0.0, 0.0, 0.0, 0.0]), _W_EPOCH;
+                       coord_sys = EarthMJ2000Eq)
+    position_magnitude!(still; to = 8000.0)
+    @test state(still) == [8000.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+end
+
+# A spacecraft can store Keplerian elements. A write whose state has none, such as a zero speed,
+# returned normally and left six NaN; `state!` stored NaN on any spacecraft.
+@testset "a write the spacecraft cannot store is refused, and the state is not touched" begin
+    kep = Spacecraft(state = KeplerianState(7000.0, 0.01, 0.5, 0.1, 0.2, 0.3), time = _W_EPOCH,
+                     coord_sys = EarthMJ2000Eq)
+    before = copy(kep.state.state)
+    for write! in (() -> velocity_magnitude!(kep; to = 0.0),
+                   () -> velocity_vector!(kep; to = 7.5 * normalize(position_vector(kep))),
+                   () -> position_vector!(kep; to = [0.0, 0.0, 0.0]))
+        @test_throws ArgumentError write!()
+        @test kep.state.state == before
+    end
+    sat = _w_sat(); x0 = copy(state(sat))
+    @test_throws ArgumentError state!(sat; to = [NaN, 0.0, 0.0, 0.0, 7.5, 0.0])
+    @test state(sat) == x0
+end
+
 @testset "delta_v_magnitude! scales the delta-V and holds its direction" begin
     man = ImpulsiveManeuver(axes = VNB(), element1 = 0.1, element2 = 0.2, element3 = -0.3)
     d0  = delta_v(man)
@@ -296,4 +333,17 @@ end
     @test_throws ArgumentError delta_v_magnitude!(zero_burn; to = 0.1)
     @test_throws ArgumentError delta_v_magnitude!(man; to = -0.1)
     @test delta_v_magnitude(man) ≈ 0.25 rtol = 1e-14
+end
+
+# A NaN or Inf delta-V was stored, and surfaced only later as a bad state after the burn.
+@testset "a delta-V that is not finite is refused, and the maneuver is unchanged" begin
+    man = ImpulsiveManeuver(axes = VNB(), element1 = 0.1, element2 = 0.2, element3 = -0.3)
+    d0  = delta_v(man)
+    for write! in (() -> delta_v!(man; to = [NaN, 0.0, Inf]),
+                   () -> delta_v_magnitude!(man; to = Inf),
+                   () -> set_quantity!(man, delta_v; to = [0.1, NaN, 0.0]))
+        e = try; write!(); nothing; catch e; e; end
+        @test e isa ArgumentError && occursin("must be finite", e.msg)
+        @test delta_v(man) == d0
+    end
 end

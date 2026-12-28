@@ -25,20 +25,28 @@ using AstroUniverse: earth
 export Spacecraft, get_state, to_posvel, set_posvel!, total_mass
 export AbstractDragGeometry, SphericalDrag
 export AbstractSRPGeometry, SphericalSRP
+export AbstractTransponder, transponder
 export CADModel
 export HistorySegment, SpacecraftHistory
-export push_segment!
+export push_segment!, start_segment!, record!, end_segment!
+export state_at, coverage, read_ephemeris
 export to_float64
-export Mass
-export GroundStation, AbstractGeodeticReference, Ellipsoid, is_visible
+export Mass, DragCoefficient, SRPCoefficient
+export drag_coefficient, drag_coefficient!, srp_coefficient, srp_coefficient!
+export GroundStation, AbstractGeodeticReference, Ellipsoid, is_visible, elevation
+export AbstractDisplacement, displacement
+export AbstractTroposphere, NoTroposphere, AbstractIonosphere, NoIonosphere, delay
 
 import EpicycleBase: AbstractPoint, AbstractParamTag, get_field, set_field!
+import EpicycleBase: label, set_quantity!, tag
 
 include("cadmodel.jl")
 include("spacecraft_history.jl")
 include("drag_geometry.jl")
 include("srp_geometry.jl")
+include("transponder.jl")
 include("spacecraft.jl")
+include("history_evaluation.jl")
 include("ground_station.jl")
 include("tags.jl")
 include("frame_conversion.jl")

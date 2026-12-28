@@ -64,14 +64,14 @@ using FileIO
         
         # Define solver variables
         var_toi = SolverVariable(
-            calc = ManeuverCalc(toi, sat, DeltaVVector()),
+            calc = Calc(delta_v, toi),
             name = "toi",
             lower_bound = [0.0, 0.0, 0.0],
             upper_bound = [2.5, 0.0, 0.0]
         )
         
         var_moi = SolverVariable(
-            calc = ManeuverCalc(moi, sat, DeltaVVector()),
+            calc = Calc(delta_v, moi),
             name = "moi",
             lower_bound = [0.0, 0.0, 0.0],
             upper_bound = [3.0, 0.0, 0.0]
@@ -139,14 +139,14 @@ using FileIO
         
         # Define solver variables
         var_toi = SolverVariable(
-            calc = ManeuverCalc(toi, sat, DeltaVVector()),
+            calc = Calc(delta_v, toi),
             name = "toi",
             lower_bound = [0.0, 0.0, 0.0],
             upper_bound = [2.5, 0.0, 0.0]
         )
         
         var_moi = SolverVariable(
-            calc = ManeuverCalc(moi, sat, DeltaVVector()),
+            calc = Calc(delta_v, moi),
             name = "moi",
             lower_bound = [0.0, 0.0, 0.0],
             upper_bound = [3.0, 0.0, 0.0]

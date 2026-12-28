@@ -56,7 +56,7 @@ end
         e
     end
     @test err isa ArgumentError
-    @test occursin("scale must be positive", err.msg)
+    @test occursin("scale must be finite and positive", err.msg)
     @test occursin("-5.0", err.msg)
 end
 

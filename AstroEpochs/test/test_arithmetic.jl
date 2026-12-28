@@ -88,3 +88,16 @@ end
     z = Time(2451545.0, 0.0, TT(), JD())
     @test hash(z) == hash(Time(2451545.0, -0.0, TT(), JD()))
 end
+
+@testset "times — every so many days, the last at the stop" begin
+    t0 = Time("2011-02-07T00:00:00", UTC(), ISOT())
+    weekly = times(t0, t0 + 35; every = 7)
+    @test length(weekly) == 6 && weekly[1] == t0 && weekly[end] == t0 + 35
+    @test all(k -> weekly[k] == t0 + 7 * (k - 1), 1:6)           # whole multiples of every, no drift
+    short = times(t0, t0 + 4.34; every = 1)
+    @test length(short) == 6 && short[end] == t0 + 4.34 && short[5] == t0 + 4   # the last step shorter
+    @test length(times(t0, t0 + 0.5; every = 1)) == 2                          # a span shorter than every
+    @test length(times(t0, t0 + 35 + 1e-7 / 86400; every = 7)) == 6             # no sliver under a microsecond
+    @test_throws ArgumentError times(t0, t0; every = 1)
+    @test_throws ArgumentError times(t0, t0 + 1; every = 0)
+end

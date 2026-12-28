@@ -31,9 +31,6 @@ _sat()  = Spacecraft(CartesianState([7000.0, 1000.0, 2000.0, 1.5, 6.5, 1.0]), _S
     man = _burn()
     @test delta_v(man) == [1.0, 2.0, 3.0]
 
-    # Agrees with the shipped tag, which took a spacecraft it never used.
-    @test delta_v(man) == get_calc(ManeuverCalc(man, _sat(), DeltaVVector()))
-
     delta_v!(man; to = [4.0, 5.0, 6.0])
     @test delta_v(man) == [4.0, 5.0, 6.0]
     @test man.element1 == 4.0 && man.element2 == 5.0 && man.element3 == 6.0
@@ -58,27 +55,28 @@ end
     @test !is_settable(_sat(), delta_v)
 end
 
-@testset "set_calc! writes through a Calc" begin
+@testset "set_quantity! writes through a Calc" begin
     man = _burn()
     c   = Calc(delta_v, man)
 
     @test c() == [1.0, 2.0, 3.0]
-    @test calc_numvars(c) == 3
-    @test calc_is_settable(c)
+    @test AstroCallbacks.calc_numvars(c) == 3
+    @test is_settable(c)
+    @test AstroCallbacks._subjects_from_calc(c) == (man,)
 
-    set_calc!(c, [7.0, 8.0, 9.0])
+    set_quantity!(c; to = [7.0, 8.0, 9.0])
     @test c() == [7.0, 8.0, 9.0]
     @test man.element1 == 7.0          # it really reached the maneuver
 
     # A pair with no set_quantity! method refuses rather than failing later.
-    e = try; set_calc!(Calc(position_dot_velocity, _sat()), 1.0); nothing; catch e; e; end
+    e = try; set_quantity!(Calc(position_dot_velocity, _sat()); to = 1.0); nothing; catch e; e; end
     @test e isa ArgumentError
     @test occursin("cannot be set", e.msg)
 end
 
 @testset "a scalar quantity is one variable" begin
     sat = _sat()
-    @test calc_numvars(Calc(position_magnitude, sat)) == 1
-    @test calc_numvars(Calc(position_vector, sat))    == 3
+    @test AstroCallbacks.calc_numvars(Calc(position_magnitude, sat)) == 1
+    @test AstroCallbacks.calc_numvars(Calc(position_vector, sat))    == 3
 end
 

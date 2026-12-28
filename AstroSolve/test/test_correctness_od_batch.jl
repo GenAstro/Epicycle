@@ -1,7 +1,7 @@
 # Copyright (C) 2025 Gen Astro LLC
 # SPDX-License-Identifier: LicenseRef-GenAstro-SourceAvailable-1.0
 
-# Orbit determination through the model-based entry point.
+# Orbit determination through `solve!`.
 #
 # This is the path a user takes: an ODProblem holding a spacecraft, a propagator and the
 # measurements, `Vary(state, sc; ...)` to say what is estimated, and observation records in.
@@ -22,11 +22,9 @@
 # check. Checking the error against the reported sigma tests covariance realism instead, which
 # is the property an operator relies on. A loose absolute bound sits alongside it so the pair
 # cannot both pass on a covariance that is merely self-consistent and wrong.
-#
-# Covers the model-based halves of BatchLeastSquares.jl — build_od_closures, the ODProblem
-# entry point, and the range and Doppler predictors.
 
 using AstroSolve
+using AstroSolve: solve!
 using AstroModels
 using AstroProp
 using AstroStates
@@ -38,8 +36,6 @@ using LinearAlgebra
 using OrdinaryDiffEqHighOrderRK: DP8
 using Test
 
-const _OD_BLS = AstroSolve.BatchLeastSquares
-
 # A low Earth orbit, and one station that sees it.
 const _OD_T0    = Time("2020-03-01T00:00:00.000", TT(), ISOT())
 const _OD_TRUTH = [6878.137, 0.0, 0.0, 0.0, 4.71754, 5.99820]
@@ -47,9 +43,11 @@ const _OD_TRUTH = [6878.137, 0.0, 0.0, 0.0, 4.71754, 5.99820]
 const _OD_SIG_R = 1e-3      # range sigma, km
 const _OD_SIG_D = 1e-6      # range-rate sigma, km/s
 
+# The records below are made at every epoch of the arc, through the Earth included, so the
+# station's mask is off: a fit excludes what a station cannot see.
 _od_station() = GroundStation(name = "DSS-14", body = earth,
                               latitude = 35.4267, longitude = -116.89,
-                              altitude = 1.0, min_elevation = 0.0)
+                              altitude = 1.0, min_elevation = -90.0)
 
 _od_prop() = OrbitPropagator(ForceModel(PointMassGravity(earth, ())),
                              IntegratorConfig(DP8(); dt = 60.0,
@@ -71,18 +69,21 @@ _od_specs(gs, sc) = AbstractMeasurement[
     TwoWayRange(  SignalPath(gs, sc, gs); noise = MeasurementNoise(_OD_SIG_R)),
     TwoWayDoppler(SignalPath(gs, sc, gs); noise = MeasurementNoise(_OD_SIG_D))]
 
+# A measurement predicted from a spacecraft state `y` at `t`, the station at its own position.
+_od_predict(spec, y, t) = AstroSolve.predict(spec, t, p -> p isa Spacecraft ? y : vcat(AstroModels.get_state(p, t)...))
+
 """Propagate the truth step by step and read range and range rate to `gs` at each stop.
 
-There is no interpolate-at-epoch accessor, so the truth is marched forward one interval at a
-time and the state is read where the propagation stops. That also keeps the observation epochs
-exactly at integrator stopping points rather than interpolated between them.
+The truth is marched forward one interval at a time and the state is read where the propagation
+stops, so the observation epochs are integrator stopping points rather than interpolated between
+them, and the data is made without the trajectory the estimator integrates.
 """
 function _od_truth_records(offsets_s)
     gs   = _od_station()
     sc   = _od_sc(_OD_TRUTH)
     prop = _od_prop()
 
-    recs = AstroSolve.ObservationRecord[]
+    recs = AstroSolve.AbstractObservation[]
     prev = 0.0
     for dt in offsets_s
         propagate!(prop, sc, StopAt(sc, PropDurationSeconds(), dt - prev))
@@ -90,12 +91,10 @@ function _od_truth_records(offsets_s)
         t    = _od_as_isot(sc.time)
         y    = to_posvel(sc)
         path = SignalPath(gs, sc, gs)
-        rho    = _OD_BLS._predict(TwoWayRange(path;   noise = MeasurementNoise(_OD_SIG_R)),
-                                  y, sc.time, sc)
-        rhodot = _OD_BLS._predict(TwoWayDoppler(path; noise = MeasurementNoise(_OD_SIG_D)),
-                                  y, sc.time, sc)
-        push!(recs, AstroSolve.ObservationRecord(:RANGE,   t, rho,    "DSS-14"))
-        push!(recs, AstroSolve.ObservationRecord(:DOPPLER, t, rhodot, "DSS-14"))
+        rho    = _od_predict(TwoWayRange(path;   noise = MeasurementNoise(_OD_SIG_R)), y, sc.time)
+        rhodot = _od_predict(TwoWayDoppler(path; noise = MeasurementNoise(_OD_SIG_D)), y, sc.time)
+        push!(recs, Observation(TwoWayRange, t, rho,    "DSS-14"))
+        push!(recs, Observation(TwoWayDoppler, t, rhodot, "DSS-14"))
     end
     return gs, recs
 end
@@ -112,38 +111,42 @@ const _OD_OFFSETS = collect(60.0:60.0:5400.0)
     guess = _OD_TRUTH .+ [1.0, -1.0, 0.5, 1e-3, -1e-3, 5e-4]
     sc    = _od_sc(guess)
     y0    = Vary(state, sc; guess = guess,
-                 covariance = Diagonal([1e2, 1e2, 1e2, 1e-2, 1e-2, 1e-2]))
+                 sigma = [10.0, 10.0, 10.0, 0.1, 0.1, 0.1])
 
     problem = ODProblem(spacecraft = sc, propagator = _od_prop(),
                         measurements = _od_specs(gs, sc),
                         solve_for = [y0])
 
-    res = _OD_BLS.solve_batch_ls!([y0], recs; model = problem, n_iters = 10)
+    res = solve!(problem, recs; method = Batch(iterations = 10, abs_tol = 1e-6))
+    @test res.converged
 
     # The formal covariance is a covariance.
-    @test res.P_hat ≈ res.P_hat' atol = 1e-10
-    @test isposdef(Symmetric(res.P_hat))
-    @test res.sigma ≈ sqrt.(diag(res.P_hat)) atol = 1e-12
+    @test res.covariance ≈ res.covariance' atol = 1e-10
+    @test isposdef(Symmetric(res.covariance))
+    @test res.sigma ≈ sqrt.(diag(res.covariance)) atol = 1e-12
     @test all(res.sigma .> 0)
+    @test all(abs.(diag(res.correlation) .- 1) .< 1e-12)
 
     # Every component lands inside three times the uncertainty the fit reports. This catches a
     # covariance scaled wrongly or an estimate that stopped early, and it does not encode a
     # tolerance the geometry cannot deliver.
-    err = abs.(res.X_hat .- _OD_TRUTH)
+    err = abs.(res.estimate .- _OD_TRUTH)
     @test all(err .<= 3 .* res.sigma)
 
     # The uncertainty itself is small, so the check above cannot be satisfied by a fit that
     # reports huge sigmas and learned nothing. One orbit of range and Doppler from one station
     # gives metres in position and millimetres per second in velocity.
-    @test norm(res.X_hat[1:3] .- _OD_TRUTH[1:3]) < 5e-2
-    @test norm(res.X_hat[4:6] .- _OD_TRUTH[4:6]) < 5e-5
+    @test norm(res.estimate[1:3] .- _OD_TRUTH[1:3]) < 5e-2
+    @test norm(res.estimate[4:6] .- _OD_TRUTH[4:6]) < 5e-5
 
     # Noise-free data leaves residuals at the level the geometry and integrator can hold, not
     # at the assumed measurement sigma.
-    @test maximum(abs, reduce(vcat, res.residuals)) < 1e-3
+    @test maximum(abs, res.residuals) < 1e-3
+    @test length(res.residuals) == length(recs)
 
     # And the estimate is written back onto the spacecraft, which is where a user reads it.
     @test norm(to_posvel(sc)[1:3] .- _OD_TRUTH[1:3]) < 5e-2
+    @test to_posvel(sc) == res.estimate
 end
 
 @testset "OD batch — the answer does not depend on the starting error" begin
@@ -158,11 +161,11 @@ end
         guess = _OD_TRUTH .+ err
         sc    = _od_sc(guess)
         y0    = Vary(state, sc; guess = guess,
-                     covariance = Diagonal([1e4, 1e4, 1e4, 1e0, 1e0, 1e0]))
+                     sigma = [100.0, 100.0, 100.0, 1.0, 1.0, 1.0])
         problem = ODProblem(spacecraft = sc, propagator = _od_prop(),
                             measurements = _od_specs(gs, sc),
                             solve_for = [y0])
-        _OD_BLS.solve_batch_ls!([y0], recs; model = problem, n_iters = 12).X_hat
+        solve!(problem, recs; method = Batch(iterations = 12, abs_tol = 1e-6)).estimate
     end
 
     for a in answers
@@ -184,8 +187,8 @@ end
     y = to_posvel(sc)
     path = SignalPath(gs, sc, gs)
 
-    rho    = _OD_BLS._predict(TwoWayRange(path;   noise = MeasurementNoise(0.0)), y, t, sc)
-    rhodot = _OD_BLS._predict(TwoWayDoppler(path; noise = MeasurementNoise(0.0)), y, t, sc)
+    rho    = _od_predict(TwoWayRange(path;   noise = MeasurementNoise(0.0)), y, t)
+    rhodot = _od_predict(TwoWayDoppler(path; noise = MeasurementNoise(0.0)), y, t)
 
     # Two-way range over an out-and-back path is twice the one-way distance, and the path sums
     # legs rather than doubling implicitly, so this is a real check on the summation.
@@ -198,49 +201,167 @@ end
     v_gs = get_state(gs, t)[2]
     los  = (y[1:3] .- r_gs) ./ one_way
     @test rhodot ≈ 2 * dot(y[4:6] .- v_gs, los) atol = 1e-9
-
-    # A one-participant path cannot be a measurement, and says so.
-    @test_throws ArgumentError _OD_BLS._predict(
-        TwoWayRange(SignalPath(gs); noise = MeasurementNoise(0.0)), y, t, sc)
 end
 
-@testset "OD batch — closures and schedule come off the model" begin
-    # build_od_closures is what turns records plus a model into the low-level estimator's
-    # arguments. Its job is to need nothing from the caller, so the shapes it produces are the
-    # contract worth asserting.
+@testset "OD batch — the data must belong to the problem" begin
     gs, recs = _od_truth_records(_OD_OFFSETS[1:5])   # five epochs, range and Doppler at each
     sc = _od_sc(_OD_TRUTH)
-    problem = ODProblem(spacecraft = sc, propagator = _od_prop(),
-                        measurements = _od_specs(gs, sc),
-                        solve_for = Any[])
 
-    dyn, meas, obs_times, obs_data, R_per_obs = _OD_BLS.build_od_closures(recs, problem)
-
-    @test length(obs_times) == 10
-    @test length(obs_data)  == 10
-    @test length(R_per_obs) == 10
-
-    # Times are seconds since the spacecraft epoch, in order. Differencing two epochs held as a
-    # Julian day pair resolves to a few microseconds near JD 2.45e6, so the first offset comes
-    # back as 59.99999642 rather than exactly 60; the tolerance is that resolution, not slack.
-    @test issorted(obs_times)
-    @test obs_times[1] ≈ 60.0 atol = 1e-4
-
-    # Each record is one scalar observation, and R is the sigma squared of its own spec — read
-    # off the measurement rather than supplied by the caller. Two kinds, two variances.
-    @test all(length(d) == 1 for d in obs_data)
-    @test all(size(R) == (1, 1) for R in R_per_obs)
-    @test sort(unique(R[1, 1] for R in R_per_obs)) ≈ sort([_OD_SIG_R^2, _OD_SIG_D^2])
-
-    # An empty record stream is refused, naming what is needed.
-    @test_throws ArgumentError _OD_BLS.build_od_closures(AstroSolve.ObservationRecord[], problem)
-
-    # Records whose kind has no matching measurement on the model are refused too, since the
-    # alternative is silently dropping data. This model has range but no Doppler spec.
+    # Records whose kind has no matching measurement on the problem are left out, never silently:
+    # the solve warns at once, naming them. This problem has range but no Doppler, and the five
+    # range records left are too few for six parameters.
     range_only = ODProblem(spacecraft = sc, propagator = _od_prop(),
                            measurements = AbstractMeasurement[
                                TwoWayRange(SignalPath(gs, sc, gs);
                                            noise = MeasurementNoise(_OD_SIG_R))],
-                           solve_for = Any[])
-    @test_throws ArgumentError _OD_BLS.build_od_closures(copy(recs), range_only)
+                           solve_for = [Vary(state, sc; sigma = 1.0)])
+    err = @test_logs (:warn, r"5 TwoWayDoppler records along DSS-14.* have no measurement in the problem; left out") match_mode = :any (
+        try; solve!(range_only, copy(recs); method = Batch(print_status = false)); nothing; catch e; e; end)
+    @test err isa ArgumentError && occursin("5 of 5 records", sprint(showerror, err))
+
+    # An empty record stream is refused, naming what is needed.
+    @test_throws ArgumentError solve!(range_only, AstroSolve.AbstractObservation[]; method = Batch())
+
+    # A participant the estimator holds no state for is refused when its measurement is
+    # predicted. The estimator knows ground stations and the problem's spacecraft; a relay
+    # named in a path must not be given the spacecraft's state in silence.
+    relay = (name = "Relay",)
+    err = try; AstroSolve.posvel(nothing, relay, _OD_T0); nothing; catch e; e; end
+    @test err isa ArgumentError
+    @test occursin("Relay", sprint(showerror, err))
+end
+
+@testset "OD batch — a record below a station's mask is excluded, not fit" begin
+    _, recs = _od_truth_records(_OD_OFFSETS)          # made with the mask at the horizon
+    masked = GroundStation(name = "DSS-14", body = earth, latitude = 35.4267, longitude = -116.89,
+                           altitude = 1.0, min_elevation = 10.0)
+    sc = _od_sc(_OD_TRUTH .+ [0.1, -0.1, 0.1, 1e-4, -1e-4, 1e-4])
+    problem = ODProblem(spacecraft = sc, propagator = _od_prop(), measurements = _od_specs(masked, sc),
+                        solve_for = [Vary(state, sc; sigma = [1.0, 1.0, 1.0, 1e-3, 1e-3, 1e-3])])
+    fit = solve!(problem, recs; method = Batch(iterations = 3))
+    low = fit.reason .== :elevation
+    @test any(low) && !all(low)                        # the arc crosses the mask
+    @test all(isnan, fit.residuals[low]) && !any(isnan, fit.residuals[.!low])
+    @test !any(fit.used[low]) && all(fit.used[.!low])
+    @test all(h -> h.excluded == count(low), fit.history)
+    # Each record's exclusion follows the elevation at its own epoch.
+    for (r, ex) in zip(recs, low)
+        @test ex == !is_visible(masked, state(TrajectoryData(TrajectoryLayout(problem; varied = false), r.epoch), sc, r.epoch)[1:3], r.epoch)
+    end
+    # The sequential filter leaves the same records out, with the same reasons.
+    sc2 = _od_sc(_OD_TRUTH .+ [0.1, -0.1, 0.1, 1e-4, -1e-4, 1e-4])
+    problem2 = ODProblem(spacecraft = sc2, propagator = _od_prop(), measurements = _od_specs(masked, sc2),
+                         solve_for = [Vary(state, sc2; sigma = [1.0, 1.0, 1.0, 1e-3, 1e-3, 1e-3])])
+    seq = solve!(problem2, recs; method = EKF())
+    @test (seq.reason .== :elevation) == low
+    @test all(isnan, seq.prefit[low]) && !any(seq.used[low])
+end
+
+# The ranging equipment tags its measurements late: every range record was taken half a second
+# after its tag, which shows as a residual proportional to the range rate. The fit recovers the
+# time bias with the state, from the records' tags alone.
+@testset "OD batch — a range time bias is recovered with the state" begin
+    δ = 0.5                                      # s, the truth
+    gs   = _od_station()
+    sc   = _od_sc(_OD_TRUTH)
+    prop = _od_prop()
+    recs = AstroSolve.AbstractObservation[]
+    prev = 0.0
+    for dt in _OD_OFFSETS
+        path = SignalPath(gs, sc, gs)
+        propagate!(prop, sc, StopAt(sc, PropDurationSeconds(), dt - prev))
+        rhodot = _od_predict(TwoWayDoppler(path), to_posvel(sc), sc.time)
+        push!(recs, Observation(TwoWayDoppler, _od_as_isot(sc.time), rhodot, "DSS-14"))
+        propagate!(prop, sc, StopAt(sc, PropDurationSeconds(), δ))      # the range is taken δ later, tagged as if not
+        rho = _od_predict(TwoWayRange(path), to_posvel(sc), sc.time)
+        push!(recs, Observation(TwoWayRange, _od_as_isot(sc.time + (-δ / 86400)), rho, "DSS-14"))
+        prev = dt + δ
+    end
+
+    guess = _OD_TRUTH .+ [1.0, -1.0, 0.5, 1e-3, -1e-3, 5e-4]
+    est   = _od_sc(guess)
+    specs = _od_specs(gs, est)
+    range_spec = specs[findfirst(m -> m isa TwoWayRange, specs)]
+    problem = ODProblem(spacecraft = est, propagator = _od_prop(), measurements = specs,
+                        solve_for = [Vary(state, est; guess = guess, sigma = [10.0, 10.0, 10.0, 0.1, 0.1, 0.1]),
+                                     Vary(time_bias, range_spec; sigma = 1.0)])
+    @test occursin("TwoWayRange DSS-14 ↔ Sat time bias", sprint(show, problem))
+    res = solve!(problem, recs; method = Batch(iterations = 10, abs_tol = 1e-8))
+    @test res.converged
+    k = findfirst(==("TwoWayRange DSS-14 ↔ Sat time bias"), res.labels)
+    @test k !== nothing
+    @test abs(res.estimate[k] - δ) < 1e-4
+    @test abs(res.estimate[k] - δ) <= 3 * res.sigma[k]
+    @test norm(res.estimate[1:3] .- _OD_TRUTH[1:3]) < 5e-2
+    @test time_bias(range_spec) ≈ res.estimate[k]
+    # The fit is as clean as one without the bias: the residuals are at the noise floor.
+    @test sqrt(sum(abs2, res.residuals[res.used]) / count(res.used)) < 1e-6
+end
+
+# A signal model that computes like `Geometric` for its first `calls` observations and then cannot.
+struct _FailingSignal <: AstroSolve.AbstractSignalModel
+    calls::Int
+    count::Base.RefValue{Int}
+end
+_FailingSignal(calls) = _FailingSignal(calls, Ref(0))
+function AstroSolve.observe(s::_FailingSignal, m, obs, source)
+    (s.count[] += 1) > s.calls && error("the model cannot be evaluated here")
+    return AstroSolve.observe(Geometric(), m, obs, source)
+end
+AstroSolve.window(::_FailingSignal, m, obs) = AstroSolve.window(Geometric(), m, obs)
+AstroSolve.excluded(::_FailingSignal, m, obs, source) = AstroSolve.excluded(Geometric(), m, obs, source)
+
+@testset "OD batch — a fit that stops says why" begin
+    gs, recs = _od_truth_records(_OD_OFFSETS)
+    nrange = count(r -> r isa TwoWayRangeObservation, recs)
+    guess = _OD_TRUTH .+ [1.0, -1.0, 0.5, 1e-3, -1e-3, 5e-4]
+
+    # The first iteration computes every observation; the second fails part way. The fit is the
+    # first iteration's, and its message names the observation and the error.
+    sc = _od_sc(guess)
+    fail = _FailingSignal(nrange + 3)
+    meas = [TwoWayRange(SignalPath(gs, sc, gs); noise = MeasurementNoise(_OD_SIG_R), signal = fail)]
+    problem = ODProblem(spacecraft = sc, propagator = _od_prop(), measurements = meas,
+                        solve_for = [Vary(state, sc; sigma = [10.0, 10.0, 10.0, 0.1, 0.1, 0.1])])
+    fit = solve!(problem, filter(r -> r isa TwoWayRangeObservation, recs); method = Batch(iterations = 5))
+    @test fit.status === :diverged
+    @test occursin("iteration 2", fit.message) && occursin("the model cannot be evaluated here", fit.message)
+    @test occursin("the model cannot be evaluated here", sprint(show, fit))
+
+    # On the a priori it is an error that carries the model's own message.
+    sc = _od_sc(guess)
+    meas = [TwoWayRange(SignalPath(gs, sc, gs); noise = MeasurementNoise(_OD_SIG_R), signal = _FailingSignal(0))]
+    problem = ODProblem(spacecraft = sc, propagator = _od_prop(), measurements = meas,
+                        solve_for = [Vary(state, sc; sigma = [10.0, 10.0, 10.0, 0.1, 0.1, 0.1])])
+    err = try solve!(problem, filter(r -> r isa TwoWayRangeObservation, recs); method = Batch()); nothing catch e; e end
+    @test err isa ArgumentError && occursin("the model cannot be evaluated here", err.msg)
+
+    # A fit that converges has nothing to say.
+    sc = _od_sc(guess)
+    problem = ODProblem(spacecraft = sc, propagator = _od_prop(), measurements = _od_specs(gs, sc),
+                        solve_for = [Vary(state, sc; sigma = [10.0, 10.0, 10.0, 0.1, 0.1, 0.1])])
+    @test isempty(solve!(problem, recs; method = Batch(iterations = 10, abs_tol = 1e-6)).message)
+end
+
+# A signal model that computes like `Geometric` plus a fixed offset, to tell which signal was used.
+struct _OffsetSignal <: AstroSolve.AbstractSignalModel
+    km::Float64
+end
+AstroSolve.observe(s::_OffsetSignal, m, obs, source) = ((v, P) = AstroSolve.observe(Geometric(), m, obs, source); (v + s.km, P))
+AstroSolve.window(::_OffsetSignal, m, obs) = AstroSolve.window(Geometric(), m, obs)
+AstroSolve.excluded(::_OffsetSignal, m, obs, source) = AstroSolve.excluded(Geometric(), m, obs, source)
+
+@testset "OD problem — the signal keyword is the problem's, not written into the measurements" begin
+    gs = _od_station()
+    sc = _od_sc(_OD_TRUTH)
+    meas = _od_specs(gs, sc)
+    offset = ODProblem(spacecraft = sc, propagator = _od_prop(), measurements = meas, signal = _OffsetSignal(1.0))
+    plain = ODProblem(spacecraft = sc, propagator = _od_prop(), measurements = meas)
+    # The measurements keep their own signal, so the second problem is the geometric one it reads as.
+    @test all(m -> m.signal isa Geometric, meas)
+    @test occursin("for every measurement (the problem's)", sprint(show, offset))
+    times = (span = (_OD_T0 + 60 / 86400, _OD_T0 + 600 / 86400), dt = 60.0)
+    a = filter(r -> r isa TwoWayRangeObservation, AstroSolve.simulate(offset; times..., noise = false))
+    b = filter(r -> r isa TwoWayRangeObservation, AstroSolve.simulate(plain; times..., noise = false))
+    @test [r.value for r in a] ≈ [r.value for r in b] .+ 1.0 rtol = 1e-14
 end

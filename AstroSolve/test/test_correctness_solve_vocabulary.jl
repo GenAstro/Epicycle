@@ -34,13 +34,11 @@ using AstroSolve
 using AstroSolve: initialize!, set_dynamics!
 using AstroProp: Vern9
 
-const _SV_BLS = AstroSolve.BatchLeastSquares
-
 # ─────────────────────────────────────────────────────────────────────────────
 # Method structs
 # ─────────────────────────────────────────────────────────────────────────────
 
-@testset "Optimize, Batch and Sequential — defaults and the solver options they make" begin
+@testset "Optimize, Batch and EKF — defaults and the solver options they make" begin
     o = Optimize()
     @test (o.max_iter, o.tol, o.print_level, o.derivatives, o.record_iterations, o.monitor) ==
           (500, 1e-6, nothing, :user, false, nothing)
@@ -48,11 +46,14 @@ const _SV_BLS = AstroSolve.BatchLeastSquares
     @test Optimize(extra = Dict("sb" => "yes")).extra == Dict{String,Any}("sb" => "yes")
 
     b = Batch()
-    @test (b.n_iters, b.tol, b.verbose) == (15, 1e-9, false)
+    @test (b.iterations, b.editing, b.abs_tol, b.rel_tol, b.max_divergences, b.reset_best, b.print_status) ==
+          (15, nothing, 1e-3, 1e-4, 3, false, true)
+    @test Batch(editing = 3.0).editing == 3.0
 
-    s = Sequential()
-    @test (s.iterations, s.tol, s.step_size, s.smoother) == (5, 1e-6, 1.0, nothing)
-    @test Sequential(smoother = RTS()).smoother isa RTS
+    s = EKF()
+    @test (s.iterations, s.editing, s.smoother, s.tol, s.print_status) == (1, nothing, nothing, 1e-2, true)
+    @test EKF(smoother = RTS()).smoother isa RTS
+    @test EKF(editing = 3.0).editing == 3.0
 
     # :fd picks forward finite differences, anything else the user's derivatives, and `extra`
     # overrides the defaults it collides with.
@@ -75,8 +76,9 @@ const _SV_TRUTH = [6878.137, 0.0, 0.0, 0.0, 4.71754, 5.99820]
 const _SV_SIG_R = 1e-3
 const _SV_SIG_D = 1e-6
 
+# The records are made at every epoch of the arc, through the Earth included, so the mask is off.
 _sv_station() = GroundStation(name = "DSS-14", body = earth, latitude = 35.4267,
-                              longitude = -116.89, altitude = 1.0, min_elevation = 0.0)
+                              longitude = -116.89, altitude = 1.0, min_elevation = -90.0)
 _sv_prop() = OrbitPropagator(ForceModel(PointMassGravity(earth, ())),
                              IntegratorConfig(Vern9(); dt = 60.0, reltol = 1e-12, abstol = 1e-12))
 _sv_sc(y0) = Spacecraft(state = CartesianState(copy(y0)), time = _SV_T0,
@@ -88,7 +90,7 @@ _sv_specs(gs, sc) = AbstractMeasurement[
 """Noise-free range and Doppler, read where a propagation of the truth stops."""
 function _sv_records(offsets)
     gs, sc, prop = _sv_station(), _sv_sc(_SV_TRUTH), _sv_prop()
-    recs = AstroSolve.ObservationRecord[]
+    recs = AstroSolve.AbstractObservation[]
     prev = 0.0
     for dt in offsets
         propagate!(prop, sc, StopAt(sc, PropDurationSeconds(), dt - prev))
@@ -96,11 +98,12 @@ function _sv_records(offsets)
         t    = Time(sc.time, ISOT())
         y    = to_posvel(sc)
         path = SignalPath(gs, sc, gs)
-        for (kind, spec) in ((:RANGE,   TwoWayRange(path;   noise = MeasurementNoise(_SV_SIG_R))),
-                             (:DOPPLER, TwoWayDoppler(path; noise = MeasurementNoise(_SV_SIG_D))))
-            push!(recs, AstroSolve.ObservationRecord(kind, t,
-                                                     _SV_BLS._predict(spec, y, sc.time, sc),
-                                                     "DSS-14"))
+        at   = p -> p isa Spacecraft ? y : vcat(AstroModels.get_state(p, sc.time)...)
+        for (kind, spec) in ((TwoWayRange,   TwoWayRange(path;   noise = MeasurementNoise(_SV_SIG_R))),
+                             (TwoWayDoppler, TwoWayDoppler(path; noise = MeasurementNoise(_SV_SIG_D))))
+            # The Doppler is the instantaneous range rate, a count of zero.
+            count = kind === TwoWayDoppler ? (; count_time = 0.0) : (;)
+            push!(recs, Observation(kind, t, AstroSolve.predict(spec, sc.time, at), "DSS-14"; count...))
         end
     end
     return recs
@@ -112,7 +115,7 @@ function _sv_problem(; solve_for = true)
     gs    = _sv_station()
     guess = _SV_TRUTH .+ _SV_GUESS_ERR
     sc    = _sv_sc(guess)
-    x0    = Vary(state, sc; guess = guess, covariance = Diagonal([1e2, 1e2, 1e2, 1e-2, 1e-2, 1e-2]))
+    x0    = Vary(state, sc; guess = guess, sigma = [10.0, 10.0, 10.0, 0.1, 0.1, 0.1])
     return ODProblem(spacecraft = sc, propagator = _sv_prop(), measurements = _sv_specs(gs, sc),
                      solve_for = solve_for ? [x0] : Any[]), x0
 end
@@ -120,42 +123,53 @@ end
 @testset "solve! for estimation — each method, from records and from a file" begin
     recs = _sv_records(60.0:60.0:5400.0)
 
-    # Batch through solve! is the batch estimator, not an approximation of it.
+    # Batch through solve! lands on the truth the noise-free data was made from, and reports how
+    # the iteration ended.
     problem, x0 = _sv_problem()
-    direct = _SV_BLS.solve_batch_ls!([x0], copy(recs); model = problem, n_iters = 15, tol = 1e-9)
-    problem, _ = _sv_problem()
     batch = solve!(problem, copy(recs); method = Batch())
-    @test batch.X_hat ≈ direct.X_hat rtol = 1e-12
-    @test batch.P_hat ≈ direct.P_hat rtol = 1e-9
-    @test norm(batch.X_hat[1:3] .- _SV_TRUTH[1:3]) < 5e-2
+    @test batch isa BatchFit
+    @test batch.converged
+    @test batch.labels == ["Sat x", "Sat y", "Sat z", "Sat vx", "Sat vy", "Sat vz"]
+    @test norm(batch.estimate[1:3] .- _SV_TRUTH[1:3]) < 5e-2
+    @test norm(batch.estimate[4:6] .- _SV_TRUTH[4:6]) < 5e-5
+    @test batch.sigma ≈ sqrt.(diag(batch.covariance))
+    @test all(batch.used) && all(==(:none), batch.reason)
+    @test to_posvel(only(problem.spacecraft)) == batch.estimate
 
     # The same data written as a CCSDS TDM and handed over as the file.
-    file = TrackingDataFile(tempname() * ".tdm")
+    file = TDMFile(tempname() * ".tdm")
     write_records(file, recs, TDMHeader("2020-03-01T12:00:00", "GEN ASTRO"),
-                  [TDMSegmentMeta(time_system = "TT", participant_1 = "DSS-14",
-                                  participant_2 = "Sat")])
-    # The file keeps epochs to the millisecond, so the data differ from the records in the last
-    # bits and the fit lands on the truth rather than on the in-memory answer.
+                  [TDMSegmentMeta(time_system = "TT", participants = ["DSS-14", "Sat"])])
+    # The file keeps epochs to the microsecond and values to 16 digits, so the data differ from the
+    # records in the last bits and the fit lands on the truth rather than on the in-memory answer.
     problem, _ = _sv_problem()
     from_file = solve!(problem, file; method = Batch())
-    @test length(first(read_records(file))) == length(recs)
-    @test norm(from_file.X_hat[1:3] .- _SV_TRUTH[1:3]) < 5e-2
-    @test norm(from_file.X_hat[4:6] .- _SV_TRUTH[4:6]) < 5e-5
+    @test length(read_records(file)) == length(recs)
+    @test norm(from_file.estimate[1:3] .- _SV_TRUTH[1:3]) < 5e-2
+    @test norm(from_file.estimate[4:6] .- _SV_TRUTH[4:6]) < 5e-5
     rm(file.path; force = true)
 
-    # Sequential: the filter alone, and the filter with its smoother.
-    # The filter's estimate is at the last observation, so compare it with the truth flown there.
+    # EKF: the filter alone, and the filter with its smoother.
+    # The filter's estimate is at the last observation, so compare it with the truth flown there,
+    # which is also where the spacecraft now is.
     truth_end = _sv_sc(_SV_TRUTH)
     propagate!(_sv_prop(), truth_end, StopAt(truth_end, PropDurationSeconds(), 5400.0))
     problem, _ = _sv_problem()
-    filtered = solve!(problem, copy(recs); method = Sequential())
-    @test filtered isa AstroSolve.ExtendedKalmanFilter.EKFResult
-    @test norm(filtered.X_hat[1:3] .- to_posvel(truth_end)[1:3]) < 1.0
+    filtered = solve!(problem, copy(recs); method = EKF())
+    @test filtered isa FilterFit
+    @test filtered.status === :filtered
+    @test norm(filtered.estimate[1:3] .- to_posvel(truth_end)[1:3]) < 1.0
+    @test to_posvel(only(problem.spacecraft)) ≈ filtered.estimate atol = 1e-12
+    @test abs(AstroSolve._od_order(only(problem.spacecraft).time) - AstroSolve._od_order(truth_end.time)) * 86400 < 1e-6
 
+    # Smoothed, the estimate is at the epoch, and so is the spacecraft.
     problem, _ = _sv_problem()
-    smoothed = solve!(problem, copy(recs); method = Sequential(iterations = 3, smoother = RTS()))
-    @test !(smoothed isa AstroSolve.ExtendedKalmanFilter.EKFResult)
-    @test norm(to_posvel(problem.spacecraft)[1:3] .- _SV_TRUTH[1:3]) < 1.0
+    smoothed = solve!(problem, copy(recs); method = EKF(iterations = 3, smoother = RTS()))
+    @test smoothed isa FilterFit
+    @test smoothed.status in (:tolerance, :max_iterations)
+    @test norm(smoothed.estimate[1:3] .- _SV_TRUTH[1:3]) < 1.0
+    @test to_posvel(only(problem.spacecraft)) ≈ smoothed.estimate atol = 1e-12
+    @test only(problem.spacecraft).time == _SV_T0
 
     # A problem with nothing to estimate, and a method that is not an estimation method.
     empty_problem, _ = _sv_problem(solve_for = false)

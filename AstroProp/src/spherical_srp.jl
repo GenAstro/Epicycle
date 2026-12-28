@@ -44,7 +44,7 @@ where ``\\alpha_S`` and ``\\alpha_B`` are the apparent radii of the Sun and the 
 from the spacecraft, ``\\alpha_D`` is the angle between them, and ``k`` is `sharpness`. The curve is
 centred where the Sun's centre sits on the body's limb and scaled by the Sun's apparent radius, so it
 tracks the [`DualCone`](@ref) penumbra at any altitude. With the default `sharpness = 3.25` the
-lighting factor is within 0.04 of `DualCone` at LEO and at GEO, and the two agree to within 1e-6
+lighting factor is within 0.042 of `DualCone` at LEO and at GEO, and the two agree to within 1e-6
 once the Sun's centre is more than about four of its apparent radii from the body's limb.
 
 # Arguments
@@ -256,6 +256,11 @@ function _state_jac_ctx!(out::AbstractMatrix, force::SolarRadiationPressure, t::
     end
     return nothing
 end
+
+param_jac!(out::AbstractVector, force::SolarRadiationPressure, tag::Mass, t::Time, y::AbstractVector, sc::Spacecraft) =
+    _param_jac_ctx!(out, force, tag, t, y, sc, nothing)
+_param_jac_ctx!(out::AbstractVector, force::SolarRadiationPressure, ::Mass, t, y, sc, params) =
+    _inverse_mass_partial!(out, force, t, y, sc, params)
 
 function accel_eval!(force::SolarRadiationPressure, t::Time, x̄::AbstractVector, x̄̇::AbstractVector,
                      sc::Spacecraft, params; jac::Dict = Dict())

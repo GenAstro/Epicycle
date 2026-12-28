@@ -12,7 +12,6 @@
 #
 #     label(::typeof(semi_major_axis))                    = "Semi-major axis"
 #     set_quantity!(sat, ::typeof(semi_major_axis); to)   = …
-#     is_cyclic(::typeof(raan))                           = true
 #     cycle(::typeof(raan))                               = 2π
 #
 # Declaring these is the whole opt-in. A user's own quantity becomes
@@ -152,14 +151,9 @@ is_settable(subject, quantity, deps...) =
 The derivative of this quantity with respect to the subject's state, one row per
 component of the quantity and one column per component of the state.
 
-This is the derivative a solver cannot work out for itself and the quantity
-can. Semi-major axis is a function of position and velocity and of nothing else,
-so the six numbers here depend on nothing outside the quantity. What the solver
-actually needs is the derivative with respect to whatever it is varying, and it
-gets there by the chain rule, multiplying this by the state transition matrix the
-propagation already produced. A quantity that tried to supply that product
-instead would have to know which solver variable was upstream of it, which is
-exactly the coupling this split keeps out of a user's code.
+No solver uses it. Event-sequence targeting takes its Jacobian by finite
+differences of the whole sequence, and phases and estimation use `@partial` and
+automatic differentiation, so a declared output partial does not change a solve.
 
 Declared as a method, the same shape as [`set_quantity!`](@ref), so a reader
 learns one rule for both. Deps are the extra arguments the reader took and are
@@ -168,9 +162,7 @@ from the same quantity read in the subject's own.
 
 Not every quantity has one. A gravitational parameter is a scalar field on a
 model rather than a function of the state; it declares [`tag`](@ref) instead and
-its derivative comes from `param_jac!`. And a quantity that declares neither is
-differentiated, which is correct and slower and requires its reader to accept
-dual numbers.
+its derivative comes from `param_jac!`.
 
 # Returns
 A matrix with one row per component of the quantity and one column per state component.
@@ -220,44 +212,26 @@ has_output_partial(subject, quantity, deps...) =
                                     map(typeof, deps)...})
 
 """
-    is_cyclic(quantity) -> Bool
-
-Whether this quantity wraps, as an angle does and a distance or an energy does not.
-
-A stopping condition on `raan = 0` brackets a sign change across a step, and at
-the 2π wrap boundary the residual jumps by a full turn, so it either misses the
-crossing or converges onto the discontinuity. This trait is how a stopping
-condition would know to unwrap first. AstroProp does not read it yet, so
-stopping on an angle is not supported.
-
-See also [`cycle`](@ref), which gives the period.
-
-# Returns
-`true` for a quantity that has declared itself cyclic; `false` by default.
-
-# Examples
-```julia
-using EpicycleBase
-is_cyclic(sin)    # false: nothing has declared it
-```
-"""
-is_cyclic(::Any) = false
-
-"""
     cycle(quantity) -> Real or nothing
 
-The period over which a cyclic quantity repeats, such as `2π` for an angle in
-radians.
+How far the quantity goes before it repeats, in its own units: `2π` for an angle in radians, `360.0`
+for one in degrees. `nothing`, the default, for a quantity that does not repeat, such as a distance.
+
+A stopping condition reads it, so that a stop on `raan = 0` or `true_anomaly = 1` is reached where the
+angle is and not where its value jumps from one end of the cycle to the other. The quantity may
+return its value in any turn; only where it is within the cycle matters.
 
 # Returns
-The period, in the quantity's own units, or `nothing` when [`is_cyclic`](@ref) is `false`.
+The cycle, or `nothing`.
 
-# Example
+# Examples
 ```jldoctest
-cycle(sin) === nothing
+hour_angle(sat) = 15.0                              # degrees, a quantity of your own
+EpicycleBase.cycle(::typeof(hour_angle)) = 360.0    # declaring that it repeats
+cycle(hour_angle), cycle(sin)
 
 # output
-true
+(360.0, nothing)
 ```
 """
 cycle(::Any) = nothing

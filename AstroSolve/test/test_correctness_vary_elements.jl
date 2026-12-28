@@ -4,12 +4,11 @@
 # A solver varying an orbital element through the quantity interface.
 #
 # `Vary(semi_major_axis, sat)` writes through `semi_major_axis!`, which holds the other five
-# Keplerian elements. Before the setters existed only the legacy `OrbitCalc(sat, SMA())` could do
-# this, so the two must now reach the same answer.
+# Keplerian elements.
 #
 # Truth: **analytic**. Two-body motion, starting just past periapsis, stopped at the first
 # apoapsis. With the eccentricity held, the apoapsis radius is a(1 + e), so the semi-major axis
-# that puts apoapsis at 10000 km is 10000 / (1 + e). Both formulations must land there.
+# that puts apoapsis at 10000 km is 10000 / (1 + e).
 
 using Test
 using Epicycle
@@ -41,16 +40,11 @@ function _ve_solve(vary)
     return result, first(result.variables)
 end
 
-@testset "Vary(semi_major_axis, sat) targets apoapsis, as the legacy OrbitCalc does" begin
+@testset "Vary(semi_major_axis, sat) targets apoapsis" begin
     a_exact = _VE_RA / (1 + _VE_ECC)
 
     r_new, a_new = _ve_solve(sat -> Vary(semi_major_axis, sat; guess = 7500.0,
                                          lower_bound = 7000.0, upper_bound = 12000.0))
     @test r_new.info === :Solve_Succeeded
     @test a_new ≈ a_exact rtol = 1e-7
-
-    r_old, a_old = _ve_solve(sat -> SolverVariable(calc = OrbitCalc(sat, SMA()), name = "sma",
-                                                   lower_bound = 7000.0, upper_bound = 12000.0))
-    @test r_old.info === :Solve_Succeeded
-    @test a_new ≈ a_old rtol = 1e-7
 end

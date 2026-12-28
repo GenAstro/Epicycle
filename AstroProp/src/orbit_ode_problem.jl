@@ -4,8 +4,7 @@
 """
     STMConfig(; Φ = false, S_p = ModelVariable[])
 
-Declares which integrated sensitivity quantities to propagate alongside the
-nominal trajectory.
+Select the state transition matrix and parameter sensitivities to propagate alongside an orbit.
 
 # Fields
 - `Φ::Bool` — propagate the 6×6 state transition matrix Φ = ∂y(t_f)/∂y(t_0)
@@ -32,8 +31,9 @@ end
 """
     OrbitODEProblem(prop, sc; duration_s, stm = nothing, dense = false)
 
-Fully specified orbital propagation problem, optionally with STM / parameter
-sensitivity propagation.
+Define a fixed-duration orbit propagation, optionally with a state transition matrix and
+parameter sensitivities. `solve(prob)` returns a `PropagationResult` without changing the input
+spacecraft's state or epoch. This interface does not take `StopAt` conditions.
 
 # Fields
 - `prop::OrbitPropagator`
@@ -42,11 +42,8 @@ sensitivity propagation.
   scale the orbit is integrated in: TT about the Earth, TDB about any other body, as
   `propagate!` integrates
 - `stm::Union{STMConfig, Nothing}`
-- `dense::Bool` — retain the integrator's dense interpolant in
-  `PropagationResult.sol` (`save_everystep = dense`,
-  `dense = dense`).  Default `false` for backward compatibility.
-  Used by callers (e.g. measurement simulators) that need to query
-  the trajectory at arbitrary epochs after the solve.
+- `dense::Bool` — retain the numerical solution in `PropagationResult.sol` for interpolation
+  after the solve. Default `false`; set it to `true` to query the trajectory between saved steps.
 
 # Example
 ```julia
@@ -71,15 +68,16 @@ end
 """
     PropagationResult
 
-Results of a `solve(OrbitODEProblem(...))` call.
+The final state, requested sensitivities and optional dense solution returned by
+`solve(OrbitODEProblem(...))`. State and sensitivity arrays use the result's numeric type `T`.
 
 # Fields
-- `y_final::Vector{Float64}` — state at t_f, in the spacecraft's coordinate system
-- `Φ::Union{Matrix{Float64}, Nothing}` — STM (nothing if not requested)
-- `S_p::Dict{ModelVariable, Vector{Float64}}` — parameter sensitivities
-- `sol::Any` — raw `ODESolution` if `prob.dense == true`, otherwise
-  `nothing`.  Typed `Any` to avoid forcing every caller to depend on
-  the concrete ODE solution type.
+- `y_final::Vector{T}` — state at t_f, in the spacecraft's coordinate system
+- `Φ::Union{Matrix{T}, Nothing}` — STM (nothing if not requested)
+- `S_p::Dict{ModelVariable, Vector{T}}` — parameter sensitivities
+- `sol::Any` - the raw `ODESolution` if `prob.dense == true`, otherwise `nothing`. Its times
+  are elapsed seconds and its states are in the integration frame. With sensitivities enabled,
+  the raw solution also contains the augmented sensitivity components.
 """
 struct PropagationResult{T<:Real}
     y_final::Vector{T}
@@ -174,11 +172,13 @@ function _plain_solve(prob::OrbitODEProblem, y0, tspan, start_epoch)
 
     ode = ODEProblem(plain_rhs!, y0, tspan)
     sol = CommonSolve.solve(ode, integ.integrator;
-                                callback = _kink_callback(prop.forces, start_epoch, (1:6,)),
+                                callback = _with_callback(_kink_callback(prop.forces, start_epoch, (1:6,)), _piece_callback(prop.forces, params.context, start_epoch, tspan...)),
+                                tstops = _breakpoints_between(prop.forces, start_epoch, tspan...),
                                 reltol = integ.reltol,
                                 abstol = integ.abstol,
                                 save_everystep = prob.dense,
                                 dense          = prob.dense)
+    _check_integration(sol, start_epoch, sc.name)
     u = sol.u[end]
     return PropagationResult{eltype(u)}(u, nothing,
                                         Dict{ModelVariable, Vector{eltype(u)}}(),
@@ -193,6 +193,8 @@ function _augmented_solve(prob::OrbitODEProblem, y0, tspan, start_epoch)
     integ  = prop.integ
     n_y    = length(y0)          # 6
     n_p    = length(stm.S_p)
+    all(mv -> _param_width(mv) == 1, stm.S_p) || throw(ArgumentError(
+        "propagate! carries the sensitivity to scalar parameters; a vector parameter is integrated by TrajectoryData"))
     n_Φ    = stm.Φ ? n_y^2 : 0
     n_aug  = n_y + n_Φ + n_y * n_p
 
@@ -248,11 +250,13 @@ function _augmented_solve(prob::OrbitODEProblem, y0, tspan, start_epoch)
 
     ode = ODEProblem(augmented_rhs!, z0, tspan)
     sol = CommonSolve.solve(ode, integ.integrator;
-                                callback = _kink_callback(forces, start_epoch, (1:6,)),
+                                callback = _with_callback(_kink_callback(forces, start_epoch, (1:6,)), _piece_callback(forces, params.context, start_epoch, tspan...)),
+                                tstops = _breakpoints_between(forces, start_epoch, tspan...),
                                 reltol = integ.reltol,
                                 abstol = integ.abstol,
                                 save_everystep = prob.dense,
                                 dense          = prob.dense)
+    _check_integration(sol, start_epoch, prob.sc.name)
 
     z_f     = sol.u[end]
     T       = eltype(z_f)

@@ -79,7 +79,7 @@ on Kepler's equation `E - e·sin E = M` (Danby starter), then `ν = atan2(√(1-
 Angles in radians. Internal helper (see `_true_to_mean_anom`).
 """
 function _mean_to_true_anom(M::Real, e::Real; tol::Real=1e-13, maxiter::Int=100)
-    Mr = mod(M, 2π)
+    Mr = _mod_2pi(M)
     E  = Mr + (sin(Mr) < 0 ? -1.0 : 1.0)*0.85*e     # Danby starter (robust to high e)
     for _ in 1:maxiter
         f = E - e*sin(E) - Mr
@@ -120,8 +120,8 @@ equinoctial-like 6-vector. Internal.
     e = sqrt(q[2]^2 + q[3]^2)
     s = q[4]^2 + q[5]^2
     i = acos(1.0 - 2.0*min(s, 1.0))
-    Ω = mod(atan(q[4], q[5]), 2π)
-    ω = mod(atan(q[2], q[3]) - Ω, 2π)
+    Ω = _mod_2pi(atan(q[4], q[5]))
+    ω = _mod_2pi(atan(q[2], q[3]) - Ω)
     M = q[6] - atan(q[2], q[3])
     return (a, e, i, Ω, ω, M)
 end
@@ -138,6 +138,10 @@ osculating Keplerian elements `[a, e, i, Ω, ω, M]` (osculating **mean anomaly*
 Radians, km, Earth-only. Faithful port of GMAT `BrouwerMeanShortToOsculatingElements`. Internal.
 """
 function _brouwer_short_mean_to_osc(blms::AbstractVector, μ::Real)
+    # The equation of center, true anomaly minus mean anomaly, is small, but each anomaly is
+    # reduced to [0, 2π) on its own: at a mean anomaly of 0 the true anomaly can come back as 2π,
+    # which under automatic differentiation it does. GMAT's formulas use the difference as it
+    # stands; here it is wrapped to [-π, π] first, which changes nothing anywhere else.
     _brouwer_guard_mu(μ, "BrouwerMeanShort")
     re = _BROUWER_RE
     j2 = _BROUWER_J2
@@ -165,7 +169,7 @@ function _brouwer_short_mean_to_osc(blms::AbstractVector, μ::Real)
     if incp > deg2rad(175.0)
         incp = π - incp; raanp = -raanp; pseudostate = 1
     end
-    raanp = mod(raanp, 2π); aopp = mod(aopp, 2π); meanAnom = mod(meanAnom, 2π)
+    raanp = _mod_2pi(raanp); aopp = _mod_2pi(aopp); meanAnom = _mod_2pi(meanAnom)
 
     eta   = sqrt(1.0 - eccp^2)
     theta = cos(incp)
@@ -190,7 +194,7 @@ function _brouwer_short_mean_to_osc(blms::AbstractVector, μ::Real)
     dinc = gm2p/2.0*theta*sin(incp)*(3.0*cos(2.0*aopp + 2.0*tap) +
              3.0*eccp*cos(2.0*aopp + tap) + eccp*cos(2.0*aopp + 3.0*tap))
 
-    draan = -gm2p/2.0*theta*(6.0*(tap - meanAnom + eccp*sin(tap)) -
+    draan = -gm2p/2.0*theta*(6.0*(_wrap_pi(tap - meanAnom) + eccp*sin(tap)) -
               3.0*sin(2.0*aopp + 2.0*tap) - 3.0*eccp*sin(2.0*aopp + tap) -
               eccp*sin(2.0*aopp + 3.0*tap))
 
@@ -198,7 +202,7 @@ function _brouwer_short_mean_to_osc(blms::AbstractVector, μ::Real)
     # below (dead code in the C++). Omitted; results identical.
 
     lgh = raanp + aopp + meanAnom + gm2p/4.0*(6.0*(-1.0 - 2.0*theta + 5.0*theta^2)*
-             (tap - meanAnom + eccp*sin(tap)) +
+             (_wrap_pi(tap - meanAnom) + eccp*sin(tap)) +
              (3.0 + 2.0*theta - 5.0*theta^2)*(3.0*sin(2.0*aopp + 2.0*tap) +
                3.0*eccp*sin(2.0*aopp + tap) + eccp*sin(2.0*aopp + 3.0*tap))) +
           gm2p/4.0*eta^2/(eta + 1.0)*eccp*(3.0*(1.0 - theta^2)*
@@ -235,7 +239,7 @@ function _brouwer_short_mean_to_osc(blms::AbstractVector, μ::Real)
         raan1 < 0.0 && (raan1 += 2π)
         aop1  = lgh - ma1 - raan1
     end
-    aop1 = mod(aop1, 2π)
+    aop1 = _mod_2pi(aop1)
 
     inc1o, raan1o = inc1, raan1
     if pseudostate != 0
@@ -287,7 +291,7 @@ function _brouwer_long_mean_to_osc(blml::AbstractVector, μ::Real)
     radper <= 3000.0 && throw(_BrouwerDomainError("BrouwerMeanLong: mean RadPer must be > 3000 km (got $radper)."))
     radper < 6378.0 && @warn "BrouwerMeanLong: mean RadPer < 6378 km — possible inside-Earth singularity inaccuracy."
     _inclination_out_of_range(blml[3]) && throw(_BrouwerDomainError("BrouwerMeanLong: mean INC must be in [0, 180°] (got $(rad2deg(blml[3]))°)."))
-    raandp = mod(raandp, 2π); aopdp = mod(aopdp, 2π); meanAnom = mod(meanAnom, 2π)
+    raandp = _mod_2pi(raandp); aopdp = _mod_2pi(aopdp); meanAnom = _mod_2pi(meanAnom)
 
     bk2 = 0.5*(j2)
     bk3 = -j3
@@ -391,10 +395,10 @@ function _brouwer_long_mean_to_osc(blml::AbstractVector, μ::Real)
         # Only the long-period corrections are dropped. The base longitude Ω + ω + M stays, or the
         # node and anomaly taken out of it below would leave ω shifted by -Ω.
         dlt1e = 0.0; eccdpdl = 0.0; dltI = 0.0; sinDH = 0.0
-        blghp = mod(raandp + aopdp + meanAnom, 2π)
+        blghp = _mod_2pi(raandp + aopdp + meanAnom)
     else
         blghp = raandp + aopdp + meanAnom + b3*cs3gd + b1*sn2gd + b2*cosGD
-        blghp = mod(blghp, 2π)
+        blghp = _mod_2pi(blghp)
         dlt1e = b14*sinGD + b13*cs2gd - b15*sin3gd
         eccdpdl = b4*sn2gd - b5*cosGD + b6*cs3gd -
                   0.25*cn2*cn*gmp2*(2.0*(3.0*theta2 - 1.0)*(adr2*cn2 + adr + 1.0)*sinta +
@@ -403,17 +407,17 @@ function _brouwer_long_mean_to_osc(blml::AbstractVector, μ::Real)
         dltI = 0.5*theta*gmp2*sinI*(eccdp*cs3fgd + 3.0*(eccdp*csf2gd + cs2gta)) -
                (a21/cn2)*(b8*sinGD + b7*cs2gd - b9*sin3gd)
         sinDH = (1.0/cosI2)*(0.5*(b12*cs3gd + b11*cosGD + b10*sn2gd -
-                  (0.5*gmp2*theta*sinI*(6.0*(eccdp*sinta - meanAnom + tadp) -
+                  (0.5*gmp2*theta*sinI*(6.0*(eccdp*sinta + _wrap_pi(tadp - meanAnom)) -
                     (3.0*(sn2gta + eccdp*snf2gd) + eccdp*sn3fgd)))))
     end
 
     blgh = blghp + ((1.0/(cn + 1.0))*0.25*eccdp*gmp2*cn2*(3.0*(1.0 - theta2)*
              (sn3fgd*((1.0/3.0) + adr2*cn2 + adr) + snf2gd*(1.0 - (adr2*cn2 + adr))) +
              2.0*sinta*(3.0*theta2 - 1.0)*(adr2*cn2 + adr + 1.0))) +
-           gmp2*1.5*((-2.0*theta - 1.0 + 5.0*theta2)*(eccdp*sinta + tadp - meanAnom)) +
+           gmp2*1.5*((-2.0*theta - 1.0 + 5.0*theta2)*(eccdp*sinta + _wrap_pi(tadp - meanAnom))) +
            (3.0 + 2.0*theta - 5.0*theta2)*(gmp2*0.25*(eccdp*sn3fgd +
              3.0*(sn2gta + eccdp*snf2gd)))
-    blgh = mod(blgh, 2π)
+    blgh = _mod_2pi(blgh)
 
     dlte = dlt1e + (0.5*cn2*((3.0*(1.0/(cn2*cn2*cn2))*gm2*(1.0 - theta2)*cs2gta*
              (3.0*eccdp*costa2 + 3.0*costa + eccdp2*costa*costa2 + eccdp)) -
@@ -425,7 +429,7 @@ function _brouwer_long_mean_to_osc(blml::AbstractVector, μ::Real)
     sqrI  = sqrt(sinDH^2 + squar)
     sqrI > 1 && throw(_BrouwerDomainError("BrouwerMeanLong: the long-period corrections put sin(i/2) at $(sqrI), above 1."))
     inc  = 2.0*asin(sqrI)
-    inc  = mod(inc, 2π)
+    inc  = _mod_2pi(inc)
 
     local ma, raan, aop
     if ecc <= 1e-11                                          # COV_EXCL_START
@@ -440,7 +444,7 @@ function _brouwer_long_mean_to_osc(blml::AbstractVector, μ::Real)
     else
         arg1 = eccdpdl*cosMADP + (eccdp + dlte)*sinMADP
         arg2 = (eccdp + dlte)*cosMADP - eccdpdl*sinMADP
-        ma = atan(arg1, arg2); ma = mod(ma, 2π)
+        ma = atan(arg1, arg2); ma = _mod_2pi(ma)
         if inc <= 1e-7
             raan = 0.0; aop = blgh - raan - ma
         else
@@ -450,7 +454,7 @@ function _brouwer_long_mean_to_osc(blml::AbstractVector, μ::Real)
         end
     end
     ma < 0.0 && (ma += 2π)
-    raan = mod(raan, 2π); aop = mod(aop, 2π)
+    raan = _mod_2pi(raan); aop = _mod_2pi(aop)
 
     inc_o, raan_o = inc, raan
     if pseudostate != 0

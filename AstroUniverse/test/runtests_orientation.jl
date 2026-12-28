@@ -13,8 +13,25 @@ using AstroUniverse
 using ForwardDiff
 using LinearAlgebra
 using Test
+using Scratch: with_scratch_directory
 
 const _JD_OR = 2458849.5
+
+# Run `f` with a temporary kernel cache, so a test that fetches a kernel never writes to the user's
+# cache. Kernels in `names` that the real cache already holds are copied in first, so a test does
+# not go to the network for a file that is already on disk.
+function _with_temporary_kernel_cache(f, names)
+    real_cache = get_spice_directory()
+    mktempdir() do dir
+        with_scratch_directory(dir) do
+            for name in names
+                source = joinpath(real_cache, name)
+                isfile(source) && cp(source, joinpath(get_spice_directory(), name))
+            end
+            f()
+        end
+    end
+end
 
 @testset "pole_axes_rotation" begin
 
@@ -270,122 +287,125 @@ end
 end
 
 @testset "the SPICE-backed model" begin
+    _with_temporary_kernel_cache(("pck00011.tpc",)) do
+        # `IAU_<BODY>` frames come from a text PCK, which is in the kernel manifest
+        # but is not one of the defaults — nothing in the shipped models needs it,
+        # since Epicycle carries its own IAU polynomials. So fetch it here, and put
+        # the kernel pool back as it was afterwards.
+        #
+        # A failure to fetch skips the checks rather than failing them: what would
+        # be broken then is the network, not the model.
+        _pck = "pck00011.tpc"
 
-    # `IAU_<BODY>` frames come from a text PCK, which is in the kernel manifest
-    # but is not one of the defaults — nothing in the shipped models needs it,
-    # since Epicycle carries its own IAU polynomials. So fetch it here, and put
-    # the kernel pool back as it was afterwards.
-    #
-    # A failure to fetch skips the checks rather than failing them: what would
-    # be broken then is the network, not the model.
-    _pck = "pck00011.tpc"
-
-    _pck_loaded = try
-        body_axes_rotation(SpiceOrientation("IAU_MARS"), 499, Time(_JD_OR, TDB(), JD()))
-        true
-    catch
-        false
-    end
-
-    _pck_fetched = false
-    if !_pck_loaded
-        try
-            download_spice_kernel(_pck)
-            load_spice_kernel(_pck)
-            _pck_loaded = _pck_fetched = true
-        catch e
-            @info "Could not fetch $(_pck); skipping the two SpiceOrientation " *
-                  "numerical checks. ($(sprint(showerror, e)))"
-        end
-    end
-
-    if _pck_loaded
-        @testset "it works where a kernel defines the frame" begin
-            R = body_axes_rotation(SpiceOrientation("IAU_MARS"), 499, Time(_JD_OR, TDB(), JD()))[1:3, 1:3]
-            @test norm(R' * R - I) < 1e-12
-            @test det(R) ≈ 1
+        _pck_loaded = try
+            body_axes_rotation(SpiceOrientation("IAU_MARS"), 499, Time(_JD_OR, TDB(), JD()))
+            true
+        catch
+            false
         end
 
-        @testset "it agrees with the polynomial model within 10 microarcseconds" begin
-            # Two independent implementations of the same IAU constants: our
-            # polynomials, and NAIF's in pck00011.tpc. Agreement is at the
-            # level of floating-point roundoff, so the tolerance is set to
-            # catch a changed constant or a dropped term rather than to
-            # accommodate a real difference between the models.
-            #
-            # Measured at this epoch, in arcseconds:
-            #   Mercury 6.4e-8   Venus 5.7e-12   Mars 9.0e-7   Jupiter 5.2e-7
-            #   Saturn  1.5e-6   Uranus 1.8e-7   Neptune 1.7e-6  Pluto 2.3e-8
-            #
-            # This compares against pck00011 specifically. An older text PCK
-            # carries the 2009 constants and would legitimately differ by more.
-            for (naifid, frame) in ((199, "IAU_MERCURY"), (299, "IAU_VENUS"),
-                                    (499, "IAU_MARS"),    (599, "IAU_JUPITER"),
-                                    (699, "IAU_SATURN"),  (799, "IAU_URANUS"),
-                                    (899, "IAU_NEPTUNE"), (999, "IAU_PLUTO"))
-                A = body_axes_rotation(SpiceOrientation(frame), naifid, Time(_JD_OR, TDB(), JD()))[1:3, 1:3]
-                B = body_axes_rotation(IAU2015(), naifid, Time(_JD_OR, TDB(), JD()))[1:3, 1:3]
-                D = A * B'
-                v = 0.5 .* (D[3,2] - D[2,3], D[1,3] - D[3,1], D[2,1] - D[1,2])
-                @test rad2deg(asin(sqrt(sum(abs2, v)))) * 3600 < 1e-5   # arcseconds
+        _pck_fetched = false
+        if !_pck_loaded
+            try
+                download_spice_kernel(_pck)
+                load_spice_kernel(_pck)
+                _pck_loaded = _pck_fetched = true
+            catch e
+                @info "Could not fetch $(_pck); skipping the two SpiceOrientation " *
+                      "numerical checks. ($(sprint(showerror, e)))"
             end
         end
 
-        @testset "its rates agree with the polynomial model" begin
-            # The block a trajectory's velocity passes through, which the check above leaves out.
-            for (naifid, frame) in ((199, "IAU_MERCURY"), (299, "IAU_VENUS"),
-                                    (499, "IAU_MARS"),    (599, "IAU_JUPITER"),
-                                    (699, "IAU_SATURN"),  (799, "IAU_URANUS"),
-                                    (899, "IAU_NEPTUNE"), (999, "IAU_PLUTO"))
-                A = body_axes_rotation(SpiceOrientation(frame), naifid, Time(_JD_OR, TDB(), JD()))[4:6, 1:3]
-                B = body_axes_rotation(IAU2015(), naifid, Time(_JD_OR, TDB(), JD()))[4:6, 1:3]
-                @test norm(A - B) / norm(B) < 1e-9
+        if _pck_loaded
+            @testset "it works where a kernel defines the frame" begin
+                R = body_axes_rotation(SpiceOrientation("IAU_MARS"), 499, Time(_JD_OR, TDB(), JD()))[1:3, 1:3]
+                @test norm(R' * R - I) < 1e-12
+                @test det(R) ≈ 1
+            end
+
+            @testset "it agrees with the polynomial model within 10 microarcseconds" begin
+                # Two independent implementations of the same IAU constants: our
+                # polynomials, and NAIF's in pck00011.tpc. Agreement is at the
+                # level of floating-point roundoff, so the tolerance is set to
+                # catch a changed constant or a dropped term rather than to
+                # accommodate a real difference between the models.
+                #
+                # Measured at this epoch, in arcseconds:
+                #   Mercury 6.4e-8   Venus 5.7e-12   Mars 9.0e-7   Jupiter 5.2e-7
+                #   Saturn  1.5e-6   Uranus 1.8e-7   Neptune 1.7e-6  Pluto 2.3e-8
+                #
+                # This compares against pck00011 specifically. An older text PCK
+                # carries the 2009 constants and would legitimately differ by more.
+                for (naifid, frame) in ((199, "IAU_MERCURY"), (299, "IAU_VENUS"),
+                                        (499, "IAU_MARS"),    (599, "IAU_JUPITER"),
+                                        (699, "IAU_SATURN"),  (799, "IAU_URANUS"),
+                                        (899, "IAU_NEPTUNE"), (999, "IAU_PLUTO"))
+                    A = body_axes_rotation(SpiceOrientation(frame), naifid, Time(_JD_OR, TDB(), JD()))[1:3, 1:3]
+                    B = body_axes_rotation(IAU2015(), naifid, Time(_JD_OR, TDB(), JD()))[1:3, 1:3]
+                    D = A * B'
+                    v = 0.5 .* (D[3,2] - D[2,3], D[1,3] - D[3,1], D[2,1] - D[1,2])
+                    @test rad2deg(asin(sqrt(sum(abs2, v)))) * 3600 < 1e-5   # arcseconds
+                end
+            end
+
+            @testset "its rates agree with the polynomial model" begin
+                # The block a trajectory's velocity passes through, which the check above leaves out.
+                for (naifid, frame) in ((199, "IAU_MERCURY"), (299, "IAU_VENUS"),
+                                        (499, "IAU_MARS"),    (599, "IAU_JUPITER"),
+                                        (699, "IAU_SATURN"),  (799, "IAU_URANUS"),
+                                        (899, "IAU_NEPTUNE"), (999, "IAU_PLUTO"))
+                    A = body_axes_rotation(SpiceOrientation(frame), naifid, Time(_JD_OR, TDB(), JD()))[4:6, 1:3]
+                    B = body_axes_rotation(IAU2015(), naifid, Time(_JD_OR, TDB(), JD()))[4:6, 1:3]
+                    @test norm(A - B) / norm(B) < 1e-9
+                end
             end
         end
-    end
 
-    @testset "it carries nothing to estimate, and says why" begin
-        @test isempty(orientation_parameters(SpiceOrientation("IAU_MARS")))
-        e = try
-            set_orientation_parameters(SpiceOrientation("IAU_MARS"), (; pole_ra = 1.0))
-            nothing
-        catch e; e; end
-        @test e isa ArgumentError
-        @test occursin("kernel", e.msg)
-    end
+        @testset "it carries nothing to estimate, and says why" begin
+            @test isempty(orientation_parameters(SpiceOrientation("IAU_MARS")))
+            e = try
+                set_orientation_parameters(SpiceOrientation("IAU_MARS"), (; pole_ra = 1.0))
+                nothing
+            catch e; e; end
+            @test e isa ArgumentError
+            @test occursin("kernel", e.msg)
+        end
 
-    _pck_fetched && unload_spice_kernel(_pck)
+        _pck_fetched && unload_spice_kernel(_pck)
+    end
 end
 
 @testset "IAU1991 against NAIF's PCK of the 1991 report" begin
-    # preliminary_pck00004.tpc carries the 1991 constants, so SPICE's IAU_MARS
-    # with it loaded is an independent evaluation of the same model. Loaded
-    # alone and unloaded after: its Mars constants would otherwise replace
-    # pck00011's. A failure to fetch skips, as above.
-    name = "preliminary_pck00004.tpc"
-    url  = "https://naif.jpl.nasa.gov/pub/naif/generic_kernels/pck/a_old_versions/" * name
-    fetched = try
-        download_spice_kernel(name, url)
-        load_spice_kernel(name)
-        true
-    catch e
-        @info "Could not fetch $(name); skipping the IAU1991 truth check. ($(sprint(showerror, e)))"
-        false
-    end
-    # Recorded as skipped, so an offline run shows it in the summary rather than passing quietly.
-    fetched || @test_skip "IAU1991 against preliminary_pck00004.tpc"
-    if fetched
-        try
-            for jd in (2451545.0, _JD_OR, 2462502.5)          # 2000, the test epoch, 2030
-                A = body_axes_rotation(SpiceOrientation("IAU_MARS"), 499, Time(jd, TDB(), JD()))
-                B = body_axes_rotation(IAU1991(), 499, Time(jd, TDB(), JD()))
-                D = A[1:3, 1:3] * B[1:3, 1:3]'
-                v = 0.5 .* (D[3,2] - D[2,3], D[1,3] - D[3,1], D[2,1] - D[1,2])
-                @test rad2deg(asin(sqrt(sum(abs2, v)))) * 3600 < 1e-3   # arcseconds
-                @test norm(A[4:6, 1:3] - B[4:6, 1:3]) / norm(B[4:6, 1:3]) < 1e-9
+    _with_temporary_kernel_cache(("preliminary_pck00004.tpc",)) do
+        # preliminary_pck00004.tpc carries the 1991 constants, so SPICE's IAU_MARS
+        # with it loaded is an independent evaluation of the same model. Loaded
+        # alone and unloaded after: its Mars constants would otherwise replace
+        # pck00011's. A failure to fetch skips, as above.
+        name = "preliminary_pck00004.tpc"
+        url  = "https://naif.jpl.nasa.gov/pub/naif/generic_kernels/pck/a_old_versions/" * name
+        fetched = try
+            download_spice_kernel(name, url)
+            load_spice_kernel(name)
+            true
+        catch e
+            @info "Could not fetch $(name); skipping the IAU1991 truth check. ($(sprint(showerror, e)))"
+            false
+        end
+        # Recorded as skipped, so an offline run shows it in the summary rather than passing quietly.
+        fetched || @test_skip "IAU1991 against preliminary_pck00004.tpc"
+        if fetched
+            try
+                for jd in (2451545.0, _JD_OR, 2462502.5)          # 2000, the test epoch, 2030
+                    A = body_axes_rotation(SpiceOrientation("IAU_MARS"), 499, Time(jd, TDB(), JD()))
+                    B = body_axes_rotation(IAU1991(), 499, Time(jd, TDB(), JD()))
+                    D = A[1:3, 1:3] * B[1:3, 1:3]'
+                    v = 0.5 .* (D[3,2] - D[2,3], D[1,3] - D[3,1], D[2,1] - D[1,2])
+                    @test rad2deg(asin(sqrt(sum(abs2, v)))) * 3600 < 1e-3   # arcseconds
+                    @test norm(A[4:6, 1:3] - B[4:6, 1:3]) / norm(B[4:6, 1:3]) < 1e-9
+                end
+            finally
+                unload_spice_kernel(name)
             end
-        finally
-            unload_spice_kernel(name)
         end
     end
 end

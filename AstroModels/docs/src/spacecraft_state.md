@@ -1,64 +1,46 @@
 # State
 
-The `state` field stores the spacecraft's orbital state (position and velocity) using the `OrbitState` type from AstroStates.
-
-## Creating Spacecraft with State
+The `state` field is the spacecraft's orbital state, held as an `OrbitState` from AstroStates.
+A concrete state such as `CartesianState` or `KeplerianState` is accepted at construction and
+kept in the representation it was given.
 
 ```julia
 using AstroModels, AstroStates
 
-# Method 1: Using CartesianState (recommended)
-sc = Spacecraft(
-    state = CartesianState([7000.0, 300.0, 0.0, 0.0, 7.5, 0.03])
-)
+# Cartesian position and velocity, km and km/s
+sc = Spacecraft(state = CartesianState([7000.0, 300.0, 0.0, 0.0, 7.5, 0.03]))
 
-# Method 2: Using KeplerianState
-sc = Spacecraft(
-    state = KeplerianState([7000.0, 0.01, deg2rad(45.0), 0.0, 0.0, 0.0])  # angles in radians
-)
+# Keplerian elements, angles in radians
+sc = Spacecraft(state = KeplerianState([7000.0, 0.01, deg2rad(45.0), 0.0, 0.0, 0.0]))
 
-# Method 3: Direct OrbitState construction
-sc = Spacecraft(
-    state = OrbitState([7000.0, 300.0, 0.0, 0.0, 7.5, 0.03], Cartesian())
-)
+# An OrbitState directly
+sc = Spacecraft(state = OrbitState([7000.0, 300.0, 0.0, 0.0, 7.5, 0.03], Cartesian()))
 ```
 
-**Note**: The spacecraft uses `OrbitState` internally but accepts concrete state types (e.g., `CartesianState`, `KeplerianState`) at construction for convenience.
+## Reading the State
 
-## Accessing State
+`get_state` returns the state in the representation you ask for, converting if the stored one
+differs. A conversion that needs a gravitational parameter takes it from the coordinate
+system's origin. `to_posvel` returns the Cartesian state as a 6-vector.
 
 <!-- doc-continue -->
 ```julia
-# Get current state in specific representation
-cart_state = get_state(sc, Cartesian())
-kep_state = get_state(sc, Keplerian())
-
-# Get position/velocity vector (6-element)
-pv = to_posvel(sc)  # [x, y, z, vx, vy, vz]
+cart = get_state(sc, Cartesian())
+kep  = get_state(sc, Keplerian())
+pv   = to_posvel(sc)        # [x, y, z, vx, vy, vz]
 ```
 
-## Modifying State
+## Writing the State
+
+`set_posvel!` writes a Cartesian 6-vector, converting it to the spacecraft's stored
+representation. Assigning `sc.state` accepts a state in any representation and converts it the
+same way.
 
 <!-- doc-continue -->
 ```julia
-# Update position and velocity
-new_pv = [7050.0, 0.0, 0.0, 0.0, 7.6, 0.0]
-set_posvel!(sc, new_pv)  # Mutates spacecraft in place
+set_posvel!(sc, [7050.0, 0.0, 0.0, 0.0, 7.6, 0.0])
+sc.state = KeplerianState([7000.0, 0.01, deg2rad(45.0), 0.0, 0.0, 0.0])
 ```
 
-## Type Promotion
-
-State components automatically promote for automatic differentiation:
-
-```julia
-using AstroModels, AstroStates, ForwardDiff
-
-# Create with Dual mass
-sc = Spacecraft(
-    state = CartesianState([7000.0, 300.0, 0.0, 0.0, 7.5, 0.03]),
-    mass = ForwardDiff.Dual(1000.0, 1.0)
-)
-
-# All state components promoted to Dual
-sc.state  # OrbitState with Dual{Float64} elements
-```
+The state elements take the spacecraft's numeric type; see
+[Numeric Type](spacecraft.md#Numeric-Type).

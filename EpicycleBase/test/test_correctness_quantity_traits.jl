@@ -34,7 +34,6 @@ struct _ReadOnly end
 
 EpicycleBase.label(::typeof(declared))     = "Declared quantity"
 EpicycleBase.unit(::typeof(declared))      = "rad"
-EpicycleBase.is_cyclic(::typeof(declared)) = true
 EpicycleBase.cycle(::typeof(declared))     = 2π
 
 EpicycleBase.set_quantity!(s::_Writable, ::typeof(declared); to) = (s.value = to)
@@ -55,7 +54,6 @@ EpicycleBase.tag(::typeof(tagged)) = _ATag()
     # default. Nothing has to be declared for a quantity to be readable.
     @test label(undeclared)       == "quantity"
     @test EpicycleBase.unit(undeclared) == ""
-    @test is_cyclic(undeclared)   == false
     @test cycle(undeclared)       === nothing
     @test tag(undeclared)         === nothing
     @test is_settable(_Writable(0.0), undeclared) == false
@@ -64,7 +62,6 @@ end
 @testset "declaring a method is the whole opt-in" begin
     @test label(declared)     == "Declared quantity"
     @test EpicycleBase.unit(declared) == "rad"
-    @test is_cyclic(declared) == true
     @test cycle(declared)     ≈ 2π
     @test tag(tagged)         isa _ATag
 end
@@ -111,7 +108,7 @@ end
     # lookup there is a real cost. These must fold to a constant.
     settable()   = is_settable(_Writable(0.0), declared)
     unsettable() = is_settable(_Writable(0.0), undeclared)
-    cyclic()     = is_cyclic(declared)
+    cyclic()     = cycle(declared) !== nothing
 
     folds_to(f, needle) = occursin(needle,
         sprint(io -> code_llvm(io, f, Tuple{}; debuginfo = :none)))

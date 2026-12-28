@@ -76,8 +76,8 @@ In the REPL, `?` enters help mode: `?Vary` gives every way a variable is declare
 
 Parameter optimization adjusts a finite set of variables to meet a set of mission constraints. 
 It supports problems such as targeting an apogee, designing a maneuver sequence,
-selecting an epoch, or identifying a model parameter.  In Epicycle, parameter optimization currently
-uses finite differencing for partial derivatives. 
+selecting an epoch, or identifying a model parameter. Parameter optimization takes its partial
+derivatives by finite differences of the whole sequence.
 
 The [Parameter optimization](optimization.md) guide develops the quick-start problem, then writes a
 three-burn GEO transfer in both supported forms: an event graph, and a domain-specific language similar to GMAT's

@@ -602,7 +602,8 @@ play rather than to a named frame: an impulsive manoeuvre with
 Contrast `VNB`, which rotates into an orbit-relative triad.
 
 This marker does not select `ICRF`, `MJ2000Eq`, or any other specific inertial
-orientation.
+orientation. When a state is held in rotating axes, such as `ITRF`, there is no
+ambient inertial frame, and a manoeuvre takes `ICRF` about the same origin.
 
 # Example
 

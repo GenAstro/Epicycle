@@ -13,6 +13,7 @@ using Test
 
 include("test_correctness_examples.jl")
 include("test_robustness_examples.jl")
+include("test_correctness_residual_plots.jl")
 
 @testset "Epicycle.jl" begin
     @testset "the umbrella re-exports each layer" begin

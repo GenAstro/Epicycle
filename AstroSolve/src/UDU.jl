@@ -231,7 +231,7 @@ be decorrelated before the call, since a scalar `R` cannot express it.
 Throws `ArgumentError` if `x` or `h` disagrees in length with `D`, and `DomainError` for a
 non-positive `R`.
 
-Bierman's algorithm; see Bierman, *Factorization Methods for Discrete Sequential Estimation*
+Bierman's algorithm; see Bierman, *Factorization Methods for Discrete EKF Estimation*
 (1977), and Grewal & Andrews, *Kalman Filtering* (3e) §6.4.
 
 # Example

@@ -19,8 +19,12 @@ to organize mission events (e.g., propagation phases).
 
 # Notes
 - States are always stored as Float64 regardless of input type (e.g., Dual numbers)
-- Immutable struct, but internal vectors can be mutated for efficiency
 - `times` and `states` are parallel vectors of equal length
+- Epochs all increase, or all decrease for a backward propagation, with no repeats, compared as
+  instants whatever their time scales
+- A usable span in the metadata (`"useable_start"`, `"useable_stop"`) must overlap the data
+- The segment holds copies of the times and states it is given
+- Read the fields, but do not change them; a history adds samples with `record!`
 
 # Examples
 ```julia
@@ -44,6 +48,18 @@ struct HistorySegment
     coordinate_system::CoordinateSystem
     name::String
     metadata::Dict{String,Any}
+    # Every constructor ends here, so every segment is checked and holds its own copies.
+    function HistorySegment(times::Vector{Time{Float64}}, states::Vector{CartesianState{Float64}},
+                            coordinate_system::CoordinateSystem, name::String, metadata::Dict{String,Any})
+        length(times) == length(states) || throw(ArgumentError(
+            "HistorySegment: times and states must have equal length; got $(length(times)) " *
+            "times and $(length(states)) states"))
+        _check_order(times)
+        own = new(copy(times), [CartesianState{Float64}(s.position, s.velocity) for s in states],
+                  coordinate_system, name, metadata)
+        _check_usable_span(own)
+        return own
+    end
 end
 
 """
@@ -77,12 +93,33 @@ function HistorySegment(times::Vector{T},
                        coord_system::CoordinateSystem;
                        name::String="",
                        metadata::Dict{String,Any}=Dict{String,Any}()) where {T<:Time, S<:CartesianState}
-    length(times) == length(states) || throw(ArgumentError(
-        "HistorySegment: times and states must have equal length; got $(length(times)) " *
-        "times and $(length(states)) states"))
-    times_f64 = [to_float64(t) for t in times]
-    states_f64 = [to_float64(s) for s in states]
+    times_f64 = Time{Float64}[to_float64(t) for t in times]
+    states_f64 = CartesianState{Float64}[to_float64(s) for s in states]
     HistorySegment(times_f64, states_f64, coord_system, name, metadata)
+end
+
+# A segment's epochs run one way: increasing, or decreasing for a backward propagation, with no
+# repeats. Steps are elapsed seconds, so epochs in different time scales are compared as instants.
+function _check_order(times::Vector{Time{Float64}})
+    steps = [_seconds(a, b) for (a, b) in zip(times, @view times[2:end])]
+    all(>(0), steps) || all(<(0), steps) || throw(ArgumentError(
+        "HistorySegment: epochs must all increase or all decrease, with no repeats"))
+    return nothing
+end
+
+# A usable span from a file must overlap the segment's data; one that misses it entirely means the
+# file is inconsistent.
+function _check_usable_span(s::HistorySegment)
+    isempty(s.times) && return nothing
+    haskey(s.metadata, "useable_start") || haskey(s.metadata, "useable_stop") || return nothing
+    lo, hi = _descending(s) ? (last(s.times), first(s.times)) : (first(s.times), last(s.times))
+    a = get(s.metadata, "useable_start", lo)
+    b = get(s.metadata, "useable_stop", hi)
+    _seconds(a, b) < 0 && ((a, b) = (b, a))
+    (_seconds(b, lo) > 0 || _seconds(hi, a) > 0) && throw(ArgumentError(
+        "HistorySegment \"$(s.name)\": its usable span, $(_label(a)) to $(_label(b)), does not " *
+        "overlap its data, $(_label(lo)) to $(_label(hi))"))
+    return nothing
 end
 
 # Base interface methods
@@ -235,73 +272,61 @@ function _time_in_its_format(t::Time)
     return t.jd
 end
 
+
 #==============================================================================
 # SpacecraftHistory
 ==============================================================================#
 
+# What a history covers, derived from its segments and rebuilt when they change. Times are seconds
+# from `ref`, as `_seconds` measures them. A piece is a stretch covered by the same segments; a
+# point is a one-state segment, such as a maneuver's.
+struct _Piece
+    lo::Float64
+    hi::Float64
+    lo_time::Time{Float64}
+    hi_time::Time{Float64}
+    covering::Vector{Int}          # segment numbers, in recording order
+end
+
+struct _Timeline
+    ref::Union{Nothing, Time{Float64}}
+    pieces::Vector{_Piece}
+    points::Vector{Tuple{Float64, Time{Float64}, Int}}
+    repeats::Vector{Pair{Int, Int}}     # a segment => the earlier one it repeats
+    fingerprint::Tuple{Int, Int}        # segment and sample counts when built
+end
+
 """
     SpacecraftHistory
 
-Container for spacecraft trajectory history, organized into segments.
-
-A SpacecraftHistory stores the complete trajectory of a spacecraft as a collection 
-of segments. Each segment represents a continuous portion of the 
-trajectory, with segments typically separated by discontinuities (e.g., maneuvers) 
-or mission phase boundaries.
+A spacecraft's recorded trajectory: its segments in the order they were recorded, and what they
+cover as a function of time. See the History page of the documentation.
 
 # Fields
-- `segments::Vector{HistorySegment}`: Solution trajectory segments
-- `iterations::Vector{HistorySegment}`: Solver iteration segments (diagnostic data)
-- `record_segments::Bool`: Enable solution segment recording (default: true)
-- `record_iterations::Bool`: Enable iteration segment recording (default: false)
+- `segments::Vector{HistorySegment}`: The trajectory, in recording order.
+- `iterations::Vector{HistorySegment}`: Solver iterations, when a solver records them; never read
+  by `state_at` or `coverage`.
+- `record_segments::Bool`, `record_iterations::Bool`: Where new segments go; set by propagators
+  and solvers.
+- `overlap`: Which segment applies where segments overlap: `:error` (default), `:newest`,
+  `:oldest`, or a vector of segment numbers and file names in order of preference.
 
 # Notes
-- Mutable struct to allow solver to control recording flags
-- Empty history is valid (zero segments)
-- Provides iteration, indexing, and standard collection interfaces
-- Iteration and indexing operate on `segments` only (solution trajectory)
-- Access `iterations` directly for diagnostic data: `history.iterations`
+- Add segments with `push_segment!`, or sample by sample with `start_segment!`, `record!` and
+  `end_segment!`. Read the fields, but do not change them.
+- `length`, indexing and iteration are over `segments`.
 
 # Examples
 ```julia
-using AstroModels, AstroEpochs, AstroUniverse, AstroFrames
-
-# Basic usage - record solution trajectory (default)
+using AstroModels, AstroEpochs, AstroUniverse, AstroFrames, AstroStates
 history = SpacecraftHistory()
-coord_sys = CoordinateSystem(earth, ICRF())
-
-segment1 = HistorySegment(coord_sys, name="orbit_1")
-push_segment!(history, segment1)
-
-# Iterate over solution segments
-for (i, segment) in enumerate(history)
-    println("Segment ", i, ": ", segment.name, " (", length(segment.times), " points)")
-end
-
-# Access by index (operates on solution segments only)
-first_segment = history[1]
-println("History contains ", length(history), " solution segments")
-
-# Advanced: Solver iteration recording for diagnostics
-# Disable solution recording, enable iteration recording
-history.record_segments = false
-history.record_iterations = true
-
-# During optimization, segments go to iterations vector
-for iter in 1:10
-    segment = HistorySegment(coord_sys, name="iteration_\$iter")
-    push_segment!(history, segment)  # Routes to history.iterations
-end
-
-# Switch back for final solution
-history.record_segments = true
-history.record_iterations = false
-final_segment = HistorySegment(coord_sys, name="solution")
-push_segment!(history, final_segment)  # Routes to history.segments
-
-# Result: 1 solution segment, 10 diagnostic iterations
-println(length(history))             # 1 (solution only)
-println(length(history.iterations))  # 10 (diagnostic data)
+cs = CoordinateSystem(earth, ICRF())
+t0 = Time("2026-10-21T00:00:00", TAI(), ISOT())
+start_segment!(history, cs; name = "coast")
+record!(history, t0, [7000.0, 0, 0, 0, 7.5, 0])
+record!(history, t0 + 60 / 86400, [7000.0, 450.0, 0, 0, 7.5, 0])
+end_segment!(history)
+coverage(history)
 ```
 """
 mutable struct SpacecraftHistory
@@ -309,37 +334,47 @@ mutable struct SpacecraftHistory
     iterations::Vector{HistorySegment}
     record_segments::Bool
     record_iterations::Bool
+    overlap::Union{Symbol, Vector{Union{Int, String}}}
+    open::Symbol                                     # :none, or where the open segment is: :segments, :iterations, :nowhere
+    timeline::Union{Nothing, _Timeline}              # nothing when the segments have changed since it was built
 end
 
 """
     SpacecraftHistory()
 
-Create an empty SpacecraftHistory with default settings.
-
-# Defaults
-- `record_segments = true`: Solution trajectory recording enabled
-- `record_iterations = false`: Iteration recording disabled (diagnostic mode off)
+An empty history that records segments, with `overlap = :error`.
 """
-SpacecraftHistory() = SpacecraftHistory(Vector{HistorySegment}(), Vector{HistorySegment}(), true, false)
+SpacecraftHistory() = SpacecraftHistory(HistorySegment[], HistorySegment[], true, false, :error, :none, nothing)
 
 """
-    SpacecraftHistory(segments::Vector{HistorySegment})
+    SpacecraftHistory(segments::Vector{HistorySegment}; overlap = :error)
 
-Create a SpacecraftHistory from an existing vector of segments with default recording settings.
-
-# Defaults
-- `iterations`: Empty vector (no iteration data)
-- `record_segments = true`: Solution trajectory recording enabled
-- `record_iterations = false`: Iteration recording disabled
+A history holding `segments`, in that order, as a reader builds one.
 """
-SpacecraftHistory(segments::Vector{HistorySegment}) = SpacecraftHistory(segments, Vector{HistorySegment}(), true, false)
+SpacecraftHistory(segments::Vector{HistorySegment}; overlap = :error) =
+    SpacecraftHistory(copy(segments), HistorySegment[], true, false, _overlap_setting(overlap), :none, nothing)
+
+function _overlap_setting(v)
+    v isa Symbol && v in (:error, :newest, :oldest) && return v
+    if v isa AbstractVector && all(x -> x isa Integer || x isa AbstractString, v)
+        return Union{Int, String}[x isa Integer ? Int(x) : String(x) for x in v]
+    end
+    throw(ArgumentError("overlap is :error, :newest, :oldest, or a vector of segment numbers and " *
+                        "file names in order of preference; got $(repr(v))"))
+end
+
+function Base.setproperty!(h::SpacecraftHistory, f::Symbol, v)
+    f === :overlap && return setfield!(h, :overlap, _overlap_setting(v))
+    f in (:segments, :iterations) && setfield!(h, :timeline, nothing)
+    return setfield!(h, f, convert(fieldtype(SpacecraftHistory, f), v))
+end
 
 # Base interface methods
 Base.length(h::SpacecraftHistory) = length(h.segments)
 Base.isempty(h::SpacecraftHistory) = isempty(h.segments)
 Base.getindex(h::SpacecraftHistory, i::Int) = h.segments[i]
 Base.getindex(h::SpacecraftHistory, r::UnitRange) = h.segments[r]
-Base.iterate(h::SpacecraftHistory, state=1) = 
+Base.iterate(h::SpacecraftHistory, state=1) =
     state > length(h.segments) ? nothing : (h.segments[state], state+1)
 Base.firstindex(h::SpacecraftHistory) = 1
 Base.lastindex(h::SpacecraftHistory) = length(h.segments)
@@ -347,94 +382,173 @@ Base.lastindex(h::SpacecraftHistory) = length(h.segments)
 """
     Base.copy(history::SpacecraftHistory)
 
-Copy a SpacecraftHistory's segment lists and recording flags. The segments
-themselves are shared with the original; use `deepcopy` for independent segments.
+Copy a SpacecraftHistory's segment lists and settings. The segments themselves are shared with
+the original; use `deepcopy` for independent segments.
 """
-function Base.copy(history::SpacecraftHistory)
-    SpacecraftHistory(copy(history.segments), copy(history.iterations), 
-                     history.record_segments, history.record_iterations)
+Base.copy(h::SpacecraftHistory) =
+    SpacecraftHistory(copy(h.segments), copy(h.iterations), h.record_segments, h.record_iterations,
+                      copy_overlap(h.overlap), h.open, nothing)
+
+copy_overlap(v) = v isa Symbol ? v : copy(v)
+
+function Base.deepcopy_internal(h::SpacecraftHistory, dict::IdDict)
+    haskey(dict, h) && return dict[h]
+    new_h = SpacecraftHistory(Base.deepcopy_internal(h.segments, dict), Base.deepcopy_internal(h.iterations, dict),
+                              h.record_segments, h.record_iterations, copy_overlap(h.overlap), h.open, nothing)
+    dict[h] = new_h
+    return new_h
 end
 
-"""
-    Base.deepcopy_internal(history::SpacecraftHistory, dict::IdDict)
+# The list a new segment goes to, as the recording flags say: iterations while a solver records
+# them, else the trajectory, else nowhere.
+_destination(h::SpacecraftHistory) = h.record_iterations ? :iterations : h.record_segments ? :segments : :nowhere
 
-Deep copy implementation for SpacecraftHistory to ensure proper copying of mutable fields.
-"""
-function Base.deepcopy_internal(history::SpacecraftHistory, dict::IdDict)
-    SpacecraftHistory(
-        Base.deepcopy_internal(history.segments, dict),
-        Base.deepcopy_internal(history.iterations, dict),
-        history.record_segments,
-        history.record_iterations
-    )
+function _refuse_if_open(h::SpacecraftHistory, what::AbstractString)
+    h.open === :none && return nothing
+    name = h.open === :nowhere ? "" : " \"" * last(getfield(h, h.open)).name * "\""
+    throw(ArgumentError("$what: a segment$name is still open, started with start_segment!; " *
+                        "end it with end_segment! first"))
 end
 
 """
     push_segment!(history::SpacecraftHistory, segment::HistorySegment)
 
-Add a segment to the history, routing based on recording flags.
+Add a complete segment, as a file reader or a maneuver has one. It goes to the trajectory, or to
+`history.iterations` while a solver is recording iterations.
 
-# Routing Logic
-- If `record_iterations=true`: adds to `history.iterations` (diagnostic data)
-- Else if `record_segments=true`: adds to `history.segments` (solution trajectory)
-- Else: no-op (segment not recorded)
-
-# Notes
-This routing is controlled by the solver during trajectory optimization:
-- During optimization iterations: `record_iterations=true, record_segments=false`
-- Final solution run: `record_iterations=false, record_segments=true`
-
-# Returns
-`nothing`. The function mutates either `history.segments` or
-`history.iterations` when the corresponding recording flag is enabled.
+# Throws
+- `ArgumentError`: if a segment started with `start_segment!` is still open.
 
 # Example
 ```julia
-using AstroUniverse: earth
-using AstroFrames: CoordinateSystem, ICRF
+using AstroModels, AstroUniverse, AstroFrames, AstroEpochs, AstroStates
 history = SpacecraftHistory()
-segment = HistorySegment(CoordinateSystem(earth, ICRF()), name = "coast")
-push_segment!(history, segment)
+cs = CoordinateSystem(earth, ICRF())
+t0 = Time("2026-10-21T00:00:00", TAI(), ISOT())
+push_segment!(history, HistorySegment([t0], [CartesianState([7000.0, 0, 0, 0, 7.5, 0])], cs; name = "fix"))
 ```
 """
-function push_segment!(history::SpacecraftHistory, segment::HistorySegment)
-    if history.record_iterations
-        push!(history.iterations, segment)
-    elseif history.record_segments
-        push!(history.segments, segment)
+function push_segment!(h::SpacecraftHistory, segment::HistorySegment)
+    _refuse_if_open(h, "push_segment!")
+    dest = _destination(h)
+    dest === :nowhere && return nothing
+    push!(getfield(h, dest), segment)
+    setfield!(h, :timeline, nothing)
+    return nothing
+end
+
+"""
+    start_segment!(history, coordinate_system; name = "", metadata = Dict{String,Any}())
+    start_segment!(f, history, coordinate_system; name = "", metadata = Dict{String,Any}())
+
+Start a segment to record one sample at a time with `record!`, and end it with `end_segment!`.
+The segment can be read while it is open, up to its last sample. With a function first, as a `do`
+block, the segment is ended however the block exits, keeping the samples recorded before an error.
+
+# Throws
+- `ArgumentError`: if a segment is already open.
+"""
+function start_segment!(h::SpacecraftHistory, cs::CoordinateSystem; name::AbstractString = "",
+                        metadata::Dict{String, Any} = Dict{String, Any}())
+    _refuse_if_open(h, "start_segment!")
+    dest = _destination(h)
+    dest === :nowhere || push!(getfield(h, dest), HistorySegment(cs; name = String(name), metadata = metadata))
+    setfield!(h, :open, dest)
+    setfield!(h, :timeline, nothing)
+    return nothing
+end
+
+function start_segment!(f::Function, h::SpacecraftHistory, cs::CoordinateSystem; kwargs...)
+    start_segment!(h, cs; kwargs...)
+    try
+        return f()
+    finally
+        h.open === :none || end_segment!(h)
     end
-    # If both false: no-op (segment not recorded)
+end
+
+"""
+    record!(history, t, state)
+
+Add a sample to the open segment: the state at `t`, as a `CartesianState` or a six-element
+position and velocity vector. It is copied and stored as Float64.
+
+# Throws
+- `ArgumentError`: if no segment is open, or `t` does not continue the segment's direction
+  (forward, or backward for a backward propagation) with no repeat.
+"""
+function record!(h::SpacecraftHistory, t::Time, state::Union{CartesianState, AbstractVector{<:Real}})
+    h.open === :none && throw(ArgumentError("record!: no segment is open; start one with start_segment!"))
+    h.open === :nowhere && return nothing
+    seg = last(getfield(h, h.open))
+    tf = to_float64(t)
+    s = state isa CartesianState ? to_float64(state) : CartesianState(_value_to_float64.(collect(state)))
+    if !isempty(seg.times)
+        step = _seconds(last(seg.times), tf)
+        # The first step sets the direction; every later one must keep it.
+        wrong_way = length(seg.times) >= 2 && (step > 0) != (_seconds(seg.times[1], seg.times[2]) > 0)
+        (step == 0 || wrong_way) && throw(ArgumentError(
+            "record!: $(_label(tf)) does not continue segment \"$(seg.name)\", whose last epoch is " *
+            "$(_label(last(seg.times))); a segment's epochs run one way, with no repeats"))
+    end
+    push!(seg.times, tf)
+    push!(seg.states, CartesianState{Float64}(s.position, s.velocity))
+    setfield!(h, :timeline, nothing)
+    return nothing
+end
+
+"""
+    end_segment!(history)
+
+End the segment started with `start_segment!`.
+
+# Throws
+- `ArgumentError`: if no segment is open.
+"""
+function end_segment!(h::SpacecraftHistory)
+    h.open === :none && throw(ArgumentError("end_segment!: no segment is open"))
+    setfield!(h, :open, :none)
     return nothing
 end
 
 """
     Base.show(io::IO, history::SpacecraftHistory)
 
-Display a SpacecraftHistory in a human-readable format.
+The segments with their spans and sample counts, then any overlaps, repeated segments, an open
+segment and solver iterations.
 """
-function Base.show(io::IO, history::SpacecraftHistory)
-    n_segments = length(history)
-    n_points = sum(length(seg.times) for seg in history.segments; init=0)
-    
-    println(io, "SpacecraftHistory with ", n_segments, 
-            n_segments == 1 ? " segment" : " segments", 
-            " (", n_points, " total points)")
-    
-    # Show iteration count if present
-    n_iterations = length(history.iterations)
-    if n_iterations > 0
-        n_iter_points = sum(length(seg.times) for seg in history.iterations; init=0)
-        println(io, "  Iterations: ", n_iterations, 
-               n_iterations == 1 ? " segment" : " segments",
-               " (", n_iter_points, " points, diagnostic data)")
-    end
-    
-    if n_segments > 0
-        for (i, segment) in enumerate(history)
-            seg_points = length(segment.times)
-            seg_name = isempty(segment.name) ? "(unnamed)" : segment.name
-            println(io, "  [", i, "] ", seg_name, ": ", seg_points, 
-                   seg_points == 1 ? " point" : " points")
+function Base.show(io::IO, h::SpacecraftHistory)
+    n = length(h.segments)
+    c = coverage(h)
+    print(io, "SpacecraftHistory, ", n, n == 1 ? " segment" : " segments")
+    isempty(c) || print(io, ", ", _label(first(c)[1]), " to ", _label(last(c)[2]))
+    shown(s) = isempty(s.name) ? "(unnamed)" : s.name
+    width = maximum((length(shown(s)) for s in h.segments); init = 0)
+    for (k, s) in enumerate(h.segments)
+        print(io, "\n  ", lpad(k, ndigits(n)), "  ", rpad(shown(s), width), "  ")
+        if isempty(s.times)
+            print(io, "no states")
+        elseif length(s.times) == 1
+            print(io, _isot(s.times[1]), " "^30, "1 state")
+        else
+            print(io, _isot(first(s.times)), " to ", _isot(last(s.times)), "   ", length(s.times), " states")
         end
     end
+    tl = _timeline(h)
+    for p in tl.pieces
+        length(p.covering) > 1 || continue
+        print(io, "\n  Segments ", _and(p.covering), " overlap from ", _isot(p.lo_time), " to ",
+              _isot(p.hi_time), "; overlap = ", repr(h.overlap))
+    end
+    for (k, j) in tl.repeats
+        print(io, "\n  Segment ", k, " repeats segment ", j)
+    end
+    h.open === :segments && print(io, "\n  Segment ", n, " is open")
+    if !isempty(h.iterations)
+        m = length(h.iterations)
+        print(io, "\n  Iterations: ", m, m == 1 ? " segment" : " segments", " (diagnostic data)")
+    end
 end
+
+_isot(t::Time) = isfinite(t.jd) ? first(t.isot, 23) : string(t.jd)
+_and(v) = length(v) == 2 ? "$(v[1]) and $(v[2])" : join(v[1:end-1], ", ") * " and $(v[end])"

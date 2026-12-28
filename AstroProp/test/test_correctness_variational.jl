@@ -317,3 +317,18 @@ end
 end
 
 nothing
+
+# ẏ = y² from y = 1 is 1/(1 - t), which has no value at t = 2.
+@testset "a variational integration that cannot reach its end is an error" begin
+    f(y, u, p, t, m) = [y[1]^2]
+    A(y, u, p, t, m) = fill(2y[1], 1, 1)
+    B(y, u, p, t, m) = zeros(1, 1)
+    p = (k = 1.0,)
+    @test propagate_with_stm(f, A, [1.0], 0.0, 0.5, nothing, nothing, nothing)[1][1] ≈ 2.0 rtol = 1e-9
+    @test_throws ErrorException propagate_with_stm(f, A, [1.0], 0.0, 2.0, nothing, nothing, nothing)
+    @test_throws ErrorException propagate_with_stm_to_times(f, A, [1.0], 0.0, [0.5, 2.0], nothing, nothing, nothing)
+    @test_throws ErrorException propagate_with_sensitivities_to_times(f, A, B, [1.0], 0.0, [0.5, 2.0], nothing, p, nothing)
+    # No times asked for, none returned.
+    @test propagate_with_stm_to_times(f, A, [1.0], 0.0, Float64[], nothing, nothing, nothing) == ([], [])
+    @test propagate_with_sensitivities_to_times(f, A, B, [1.0], 0.0, Float64[], nothing, p, nothing) == ([], [], [])
+end

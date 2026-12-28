@@ -22,14 +22,33 @@ end
 """
     _mod_2pi(x)
 
-Any angle `x` reduced to [0, 2π). `mod(x, 2π)` alone returns 2π itself for a tiny negative `x`,
-which rounds to 2π when 2π is added; that case returns 0.
+Any angle `x` reduced to [0, 2π). A tiny negative `x` rounds to 2π when 2π is added; that case
+returns 0.
+
+Written as `x - 2π⌊x/2π⌋` rather than `mod(x, 2π)`. The two give the same value, but ForwardDiff
+gives `mod` a NaN derivative at every multiple of 2π, zero among them, because `mod` jumps there.
+Reducing an angle is bookkeeping, and its derivative is 1 everywhere: an angle of exactly zero, at
+periapsis or at the node, is an ordinary state.
 """
 function _mod_2pi(x)
     x = float(x)    # an integer anomaly cannot hold π
     twopi = 2 * oftype(x, π)
-    y = mod(x, twopi)
-    return y >= twopi ? zero(y) : y
+    y = x - twopi * floor(x / twopi)
+    y < 0 && (y += twopi)
+    return y >= twopi ? y - twopi : y
+end
+
+"""
+    _wrap_pi(x)
+
+An angle difference `x` reduced to [-π, π], so that two angles each reduced to [0, 2π) on
+opposite sides of 0 differ by a small amount, not by 2π. Written with `round` for the reason
+`_mod_2pi` is written with `floor`: its derivative is 1 everywhere.
+"""
+function _wrap_pi(x)
+    x = float(x)
+    twopi = 2 * oftype(x, π)
+    return x - twopi * round(x / twopi)
 end
 
 """

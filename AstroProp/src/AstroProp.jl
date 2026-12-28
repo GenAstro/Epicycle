@@ -6,7 +6,7 @@ __precompile__()
 """
     module AstroProp
 
-Propagation interfaces, stopping conditions, and the interface to the ODE solvers.
+Propagate spacecraft orbits, locate orbital events and compute trajectory sensitivities.
 """
 module AstroProp
 
@@ -26,7 +26,7 @@ using AstroUniverse
 using AstroFrames
 using AstroModels: Spacecraft, to_posvel, set_posvel!, total_mass, SphericalDrag, AbstractDragGeometry, SphericalSRP, AbstractSRPGeometry
 using AstroModels: HistorySegment, SpacecraftHistory, push_segment!
-using AstroCallbacks: OrbitCalc, get_calc, Calc
+using AstroCallbacks: Calc
 import AstroCallbacks
 
 using SatelliteToolboxTransformations: r_eci_to_ecef, ecef_to_geodetic,
@@ -34,7 +34,7 @@ using SatelliteToolboxTransformations: r_eci_to_ecef, ecef_to_geodetic,
 import SatelliteToolboxBase: EARTH_ANGULAR_SPEED
 using StaticArrays: SVector, SMatrix
 
-import AstroCallbacks: AbstractFun, AbstractCalcVariable, AbstractOrbitVar
+import EpicycleBase: AbstractFun
 import AstroUniverse: translate
 import AstroUniverse: Mu                   # re-export below
 import AstroModels: Mass                   # re-export below
@@ -65,12 +65,16 @@ export SphericalDrag, SphericalSRP, total_mass
 export OrbitODE
 export OrbitPropagator, StopAt
 export PropDurationSeconds, PropDurationDays
+export duration, duration!
 
 export Mu, Mass                            # pass-through from AstroUniverse / AstroModels
 export JacobianConfig, JacobianResult
 export eval_jacobian!, eval_jacobian, eval_accel_and_jacobian!, accel_and_jac!, state_jac!, param_jac!
 export fd_differentiate_wrt
 export STMConfig, OrbitODEProblem, PropagationResult, solve
+export TrajectoryLayout, AbstractTrajectory, TrajectoryData, AbstractEvent, ImpulseEvent
+export sensitivity, stm, transition_matrix, columns, column, segments, dynamics_columns, force_breakpoints, component_labels
+export DeltaV                               # pass-through from AstroManeuvers
 
 """
     PosVel <: AbstractStateTag
@@ -138,13 +142,8 @@ function accel_eval! end
 
 
 # Common supertype for gravity force models recognised by `_find_center`.
-# Defined here so `PointMassGravity` can subtype it without pulling in the
-# (currently blocked) external-force adapter.
 abstract type AbstractGravityForce <: OrbitODE end
 
-# external_force.jl is intentionally not included until the AstroForceModels,
-# SatelliteToolboxGravityModels and ForwardDiff version conflict is resolved upstream.
-# The file remains in the source tree.
 include("force_context.jl")
 include("point_mass_gravity.jl")
 include("harmonic_gravity.jl")
@@ -154,15 +153,19 @@ include("exponential_atmosphere.jl")
 include("spherical_srp.jl")
 
 """
-    IntegratorConfig
+    IntegratorConfig(integrator; dt = 5000.0, reltol = 1e-9, abstol = 1e-9)
 
-Configuration parameters for orbital integration using DifferentialEquations.jl solvers.
+Set the numerical integration algorithm, initial step and local error tolerances for orbit
+propagation. The tolerances control the solver's error estimate, not a bound on the final orbit error.
 
 # Fields
 - `integrator::Any`: ODE solver algorithm (e.g., `Vern7()`, `Tsit5()`)
-- `dt::Union{Nothing, Float64}`: Fixed step size in seconds, or `Nothing` for adaptive stepping
+- `dt::Float64`: First step, in seconds. The integrator then adjusts its steps to meet `reltol` and `abstol`,
+  unless `propagate!` is called with `adaptive = false`, which makes every step `dt`. `propagate!` uses
+  `dt`; `TrajectoryData` and `OrbitODEProblem` choose their own first step from the tolerances
 - `reltol::Float64`: Relative tolerance for integration accuracy
-- `abstol::Float64`: Absolute tolerance for integration accuracy
+- `abstol::Float64`: Absolute scale for the local error estimate, in the units of each integrated
+  component: km for position and km/s for velocity
 
 # Example
 ```julia
@@ -171,13 +174,13 @@ integ = IntegratorConfig(Vern7(); dt=3600.0, abstol = 1e-12, reltol=1e-12)
 """
 struct IntegratorConfig
     integrator::Any                         
-    dt::Union{Nothing, Float64}             
+    dt::Float64
     reltol::Float64                       
     abstol::Float64                        
 
     function IntegratorConfig(
         integrator;
-        dt = 5000.0,
+        dt::Real = 5000.0,
         reltol = 1e-9,
         abstol = 1e-9
     )
@@ -186,19 +189,19 @@ struct IntegratorConfig
 end
 
 """
-    ForceModel{N} <: OrbitODE
+    ForceModel(forces...)
+    ForceModel(force_tuple)
 
-A collection of orbital dynamics forces and perturbations for spacecraft propagation.
+Combine the forces acting on a spacecraft. The resulting acceleration is the sum of their
+contributions.
 
 # Fields
 - `forces::NTuple{N, OrbitODE}`: Tuple of force models (e.g., gravity, drag, solar radiation pressure)
 - `center::Union{CelestialBody, Nothing}`: Central gravitational body, determined automatically from forces
 
-# Constructor
-    ForceModel(forces...)
-    ForceModel(force_tuple)
 
-The central body is automatically determined from the primary gravitational force in the model.
+Forces that name a central body must name the same one. At most one may supply its central
+gravity term; duplicate central gravity is an error. A model is not required to contain central gravity.
 
 # Example
 ```julia
@@ -216,6 +219,7 @@ include("orbit_propagator.jl")
 include("jacobian_config.jl")
 include("orbit_ode_problem.jl")
 include("variational.jl")
+include("trajectory.jl")
 
 """
     ForceModel(forces...)
@@ -230,8 +234,8 @@ Create a force model for orbital propagation from one or more force components.
 # Returns
 - `ForceModel{N}`: Force model with N force components
 
-The central gravitational body is automatically determined from the primary 
-gravitational force in the collection.
+The central body is taken from the forces that name one. These bodies must agree, and at most
+one force may supply the central gravity term.
 
 # Examples
 ```julia
@@ -252,9 +256,9 @@ ForceModel(forces::OrbitODE...) = ForceModel(forces)
 """
     gravity_center(force) -> Union{CelestialBody, Nothing}
 
-The central body a gravity force is referenced to, or `nothing` if the force is not central-body
-gravity (drag, SRP, …). Forces implement this so `ForceModel` can check that every gravity force
-agrees on one central body. A new gravity model participates in that check by adding a method here.
+The central body a force is referenced to, or `nothing`, the default, if it names none. Gravity,
+drag and solar radiation pressure return theirs, and `ForceModel` checks that they all name the same
+one. A new force joins that check by adding a method here.
 """
 gravity_center(::OrbitODE)             = nothing
 gravity_center(f::PointMassGravity)    = f.central_body
@@ -266,7 +270,8 @@ gravity_center(f::SolarRadiationPressure) = f.central_body
     includes_central(force) -> Bool
 
 Whether a gravity force adds the central body's own gravity (the monopole term). `ForceModel` uses
-this to ensure exactly one model provides the central term for a given body. Defaults to `false`.
+this to prevent more than one model from supplying the central term for a given body. Defaults
+to `false`; it does not check that a central term is present.
 """
 includes_central(::OrbitODE)          = false
 includes_central(f::PointMassGravity) = f.include_center
@@ -420,7 +425,7 @@ function _build_odes!(model::ForceModel, start_epoch, du, u, p, t, spacecraft_li
             # A fresh buffer per force. Built-in forces overwrite what they write and a user force
             # may add to it; without the reset an additive force counted every earlier force again.
             fill!(acc, zero(eltype(acc)))
-            accel_eval!(force, current_time, posvel, acc, sc, p)
+            accel_eval!(force, _piece_time(force, current_time, p), posvel, acc, sc, p)
             # Superimpose acceleration contributions only; kinematics set once below.
             a_sum[1] += acc[4]; a_sum[2] += acc[5]; a_sum[3] += acc[6]
         end
@@ -455,20 +460,42 @@ converted; a reader converts what it reads.
 function _update_structs!(forces::ForceModel, sol_u::Vector{<:Real}, odereg::Dict,
                           start_epochs::AbstractDict, sol_t::Real = 0.0,
                           full_sol::Union{Nothing,ODESolution} = nothing)
+    # The segments are added last, once nothing else can fail.
+    segments = Tuple{Spacecraft,HistorySegment}[]
     for (sc, idx_map) in odereg
         cs    = _integration_frame(forces, sc)
         start = start_epochs[sc]
 
         if full_sol !== nothing && sc.save_history
-            times  = [_epoch_at(start, t) for t in full_sol.t]
-            states = [CartesianState(copy(u[idx_map[:posvel]])) for u in full_sol.u]
-            push_segment!(sc.history, HistorySegment(times, states, cs, name = "propagate"))
+            # A caller's callback can save one point twice, before it acts and after. If it changed
+            # nothing the second is dropped; if it changed the state, the segment refuses the repeat,
+            # because history would interpolate across the jump.
+            ts, us = full_sol.t, full_sol.u
+            kept   = [k for k in eachindex(ts) if k == firstindex(ts) || ts[k] != ts[k - 1] || us[k] != us[k - 1]]
+            times  = [_epoch_at(start, ts[k]) for k in kept]
+            states = [CartesianState(copy(us[k][idx_map[:posvel]])) for k in kept]
+            push!(segments, (sc, HistorySegment(times, states, cs, name = "propagate")))
         end
 
         # The epoch first: the conversion into the spacecraft's coordinate system is at the end
         # epoch, which matters whenever the two origins move relative to each other.
         sc.time = _epoch_at(start, sol_t)
         :posvel in keys(idx_map) && _set_posvel_from!(sc, sol_u[idx_map[:posvel]], cs)
+    end
+    for (sc, segment) in segments
+        push_segment!(sc.history, segment)
+    end
+end
+
+# Spacecraft propagated together are integrated on one clock, so they must start at one epoch, to the
+# microsecond `TrajectoryData` allows.
+function _check_same_epoch(spacecraft, start_epoch::Time, start_epochs::AbstractDict)
+    for sc in spacecraft
+        dt = _seconds(start_epochs[sc], start_epoch)
+        abs(dt) < 1e-6 || throw(ArgumentError(
+            "propagate!: $(_label(sc)) is at another epoch than $(_label(first(spacecraft))), " *
+            "$(abs(dt)) s $(dt > 0 ? "later" : "earlier"). Spacecraft propagated together must start at " *
+            "the same epoch; propagate each to a common epoch first."))
     end
 end
 
@@ -491,6 +518,7 @@ function _propagate_dynsys!(model::DynSys, config::IntegratorConfig,
     # them, and stop conditions move `sc.time` while they are evaluated.
     start_epoch  = _start_epoch(model.forces, model.spacecraft[1])
     start_epochs = Dict(sc => _start_epoch(model.forces, sc) for sc in model.spacecraft)
+    _check_same_epoch(model.spacecraft, start_epoch, start_epochs)
 
     # Validate at most one time-based condition
     if length(time_conds) > 1
@@ -541,6 +569,23 @@ function _propagate_dynsys!(model::DynSys, config::IntegratorConfig,
     # predictor reads the state in the integration frame, where the forces evaluate it.
     posvels = [odereg[sc][:posvel][1:6] for sc in model.spacecraft]
     callbackset = _with_callback(callbackset, _kink_callback(model.forces, start_epoch, posvels))
+    callbackset = _with_callback(callbackset, _piece_callback(model.forces, params.context, start_epoch, tspan...))
+
+    # A saving interval without an end time; see _save_every_callback.
+    saveat = get(kwargs, :saveat, ())
+    if isempty(time_conds) && saveat isa Number && !iszero(saveat)
+        callbackset = _with_callback(callbackset, _save_every_callback(saveat))
+        kwargs = (; save_everystep = false, dense = false, kwargs..., saveat = ())
+    end
+
+    # The caller's callback and step times join the package's own. Passed on with the other keywords
+    # they would replace them, and the propagation would run through its stops. The callback goes
+    # last, so it sees a step already ended at a stop.
+    callbackset = _with_callback(callbackset, get(kwargs, :callback, nothing))
+    tstops = collect(Float64, _breakpoints_between(model.forces, start_epoch, tspan...))
+    for t in get(kwargs, :tstops, ())
+        push!(tstops, t)
+    end
 
     actual_direction == :forward || actual_direction == :backward ||
         error("Unknown direction: $actual_direction. Use :forward or :backward.")
@@ -548,12 +593,16 @@ function _propagate_dynsys!(model::DynSys, config::IntegratorConfig,
     prob = ODEProblem((du, u, p, t) -> _build_odes!(model.forces, start_epoch,
          du, u, p, t, model.spacecraft), state0, tspan, params)
 
+    # The end is saved whatever else is, because the spacecraft are left at the last saved point.
     sol = solve(prob, config.integrator;
-    callback=callbackset,
     dt=config.dt,
     reltol=config.reltol,
     abstol=config.abstol,
-    kwargs...)
+    kwargs...,
+    callback=callbackset,
+    tstops=tstops,
+    save_end=true)
+    _check_integration(sol, start_epoch, join((string(sc.name) for sc in model.spacecraft), " and "))
 
     _update_structs!(model.forces, sol.u[end], odereg, start_epochs, sol.t[end], sol)
 

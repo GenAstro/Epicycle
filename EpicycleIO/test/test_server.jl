@@ -142,12 +142,64 @@ end
 
 @testset "serving a request is what proves a viewer is alive" begin
     # `wants_browser` asks whether anyone polled recently. That question is only
-    # answerable because _handle stamps the clock, so the two are tested together.
+    # answerable because the server stamps the clock, so the two are tested together.
     IO_._LAST_REQUEST[] = 0.0
     _get(port, "/dashboard.html")
+    IO_._refresh_last_request!()                # the server process saw it; the session asks
     @test IO_._LAST_REQUEST[] > 0.0
     @test time() - IO_._LAST_REQUEST[] < IO_.VIEWER_TIMEOUT[]
     @test !IO_.wants_browser()                  # a live viewer: do not open another
+
+    # Asking is not a request: it does not make the server think a page is watching.
+    IO_._refresh_last_request!()
+    stamp = IO_._LAST_REQUEST[]
+    sleep(0.3)
+    IO_._refresh_last_request!()
+    @test IO_._LAST_REQUEST[] ≈ stamp atol = 0.05
+end
+
+@testset "it answers while the session computes, and what the session writes reaches it" begin
+    # The reason the server is a process of its own. A page fetches 1 s into 6 s of computing
+    # that never yields; a server inside the session answered only when the computing ended.
+    # The page is another process here too, since a request from inside the session would wait
+    # for the same scheduler.
+    out = tempname()
+    probe = """
+        using Sockets
+        sleep(2.0)
+        t = time()
+        sock = connect(Sockets.localhost, $port)
+        write(sock, "GET /server_live_probe.json HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nConnection: close\\r\\n\\r\\n")
+        raw = read(sock, String)
+        write($(repr(out)), string(time() - t, " ", last(split(raw, "\\r\\n\\r\\n"))))
+        """
+    page = run(`$(Base.julia_cmd()) --startup-file=no -e $probe`; wait = false)
+    sleep(0.5)                                  # let the probe process start
+    stop = time() + 6.0
+    written = false
+    x = 0.0
+    while time() < stop                         # computing, without a yield
+        x += sin(x)
+        if !written && time() > stop - 5.0
+            IO_.atomic_write(joinpath(dir, "server_live_probe.json"), "{\"written\":\"mid-run\"}")
+            written = true
+        end
+    end
+    wait(page)
+    latency, body = split(read(out, String), " "; limit = 2)
+    @test parse(Float64, latency) < 1.0
+    @test body == "{\"written\":\"mid-run\"}"
+    rm(out; force = true)
+    rm(joinpath(dir, "server_live_probe.json"); force = true)
+end
+
+@testset "a VS Code tab holds the page, told its server and its panels" begin
+    page = IO_.vscode_page()
+    @test occursin("<base href=\"http://127.0.0.1:$port/\"", page)
+    @test !occursin("DASHBOARD_PANELS =", page)
+    scoped = IO_.vscode_page([IO_.panel_id("Range residuals")])
+    @test occursin("window.DASHBOARD_PANELS = \"$(IO_.panel_id("Range residuals"))\"", scoped)
+    @test !IO_._show_in_vscode(())              # not in VS Code: the caller opens a browser instead
 end
 
 @testset "the url names the port, and scoping is a query" begin

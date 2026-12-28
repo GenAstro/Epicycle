@@ -53,6 +53,8 @@ include("test_correctness_target_block.jl")
 include("test_correctness_solve_nlp.jl")
 include("test_correctness_solver_monitor.jl")
 include("test_correctness_vary_elements.jl")
+include("test_correctness_vary_time.jl")
+include("test_correctness_custom_quantity.jl")
 include("runtests_show.jl")
 include("runtests_sequence_report_enhanced.jl")
 include("runtests_solve_history.jl")
@@ -67,22 +69,28 @@ include("test_correctness_udu.jl")
 include("test_correctness_process_noise.jl")
 
 include("test_correctness_measurements.jl")
-
-include("test_correctness_spring_mass.jl")
-
-include("test_correctness_ekf.jl")
-
-include("test_correctness_rts.jl")
-
+include("test_correctness_measurement_inputs.jl")
+include("test_correctness_observe.jl")
 include("test_correctness_od_batch.jl")
 include("test_correctness_od_time_scales.jl")
 include("test_correctness_simulate.jl")
+include("test_correctness_od_frames.jl")
+include("test_correctness_od_events.jl")
 
-include("test_correctness_od_iterated.jl")
+include("test_correctness_od_sequential.jl")
+include("test_correctness_od_editing.jl")
+include("test_robustness_od_editing.jl")
+include("test_correctness_od_batch_convergence.jl")
+include("test_correctness_od_srif.jl")
+include("test_correctness_od_priors.jl")
+include("test_correctness_od_summary.jl")      # after od_priors, whose setup it uses
+include("test_correctness_od_measurement_set.jl")   # after od_priors, whose setup it uses
+include("test_correctness_od_editor.jl")            # after od_priors, whose setup it uses
+include("test_correctness_od_ephemeris_residuals.jl")
+include("test_robustness_od_divergence.jl")          # after od_priors, whose setup it uses
+include("test_correctness_od_observability.jl")     # after od_priors, whose setup it uses
 
 include("test_correctness_tdm_io.jl")
-
-include("test_correctness_batch_priors.jl")
 
 include("test_correctness_brachistochrone.jl")
 

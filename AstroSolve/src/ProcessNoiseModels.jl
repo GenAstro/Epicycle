@@ -6,7 +6,7 @@ module ProcessNoiseModels
 
 using LinearAlgebra
 
-export ProcessNoiseModel, NoNoise, DiagonalSNC, discretize
+export ProcessNoiseModel, NoNoise, DiagonalSNC, GaussMarkov, PerPass, discretize
 
 """
     ProcessNoiseModel
@@ -129,5 +129,74 @@ function discretize(m::DiagonalSNC, Δt::Real, n_local::Integer)
     end
     return G, q
 end
+
+
+# ── Gauss-Markov ────────────────────────────────────────────────────────────
+"""
+    GaussMarkov(; time_constant)
+
+First-order Gauss-Markov process noise for a quantity held constant over intervals, such as an
+empirical acceleration's constants. Each interval's value is the previous interval's times
+``m = e^{-Δt/τ}``, plus noise of covariance ``(1 - m^2) C``, where ``Δt`` is the spacing of the
+two intervals' starts, ``τ`` is `time_constant` in seconds, and ``C`` is the `covariance` on the
+`Vary`, which is therefore every interval's variance. A short time constant makes the intervals
+independent and a long one holds them close together.
+
+`SRIF` estimates a quantity with this noise and `Batch` refuses it. In `EKF` each element
+decays continuously, by ``e^{-Δt/τ}`` over a step of ``Δt``, with noise of covariance
+``(1 - e^{-2Δt/τ}) C``, so a quantity held over one interval becomes a first-order Gauss-Markov
+state of the filter.
+
+# Example
+```julia
+using AstroSolve
+GaussMarkov(time_constant = 2 * 86400.0)   # two days
+```
+"""
+struct GaussMarkov <: ProcessNoiseModel
+    time_constant::Float64
+    function GaussMarkov(; time_constant::Real)
+        isfinite(time_constant) && time_constant > 0 || throw(ArgumentError(
+            "GaussMarkov: the time constant must be a positive number of seconds; got $time_constant"))
+        return new(Float64(time_constant))
+    end
+end
+
+discretize(::GaussMarkov, ::Real, ::Integer) = throw(ArgumentError(
+    "GaussMarkov process noise correlates a quantity's intervals, which SRIF estimates; " *
+    "use solve!(...; method = SRIF())"))
+
+# ── Per pass ────────────────────────────────────────────────────────────────
+"""
+    PerPass(; gap = 3600.0)
+
+A measurement bias that starts again with each tracking pass, such as a range bias that changes
+from pass to pass with the station's and transponder's delays. A pass starts at a record of the
+measurement that follows the one before it by more than `gap` seconds.
+
+`Batch` and `SRIF` estimate one bias per pass, each with the `covariance` on the `Vary` as its a
+priori and the measurement's own bias as its a priori value. `EKF` carries one bias and, at
+the first record of each pass, resets it to that a priori value and covariance. The fit labels
+each pass by its start; afterwards the measurement holds the first pass's bias.
+
+Given on a `Vary` of `bias` only.
+
+# Example
+```julia
+using AstroSolve
+PerPass(gap = 2 * 3600.0)        # a pass ends after two hours without a record
+```
+"""
+struct PerPass <: ProcessNoiseModel
+    gap::Float64
+    function PerPass(; gap::Real = 3600.0)
+        isfinite(gap) && gap > 0 || throw(ArgumentError(
+            "PerPass: the gap must be a positive number of seconds; got $gap"))
+        return new(Float64(gap))
+    end
+end
+
+# Between passes nothing accumulates; the reset at a pass start is the filter's.
+discretize(::PerPass, ::Real, n_local::Integer) = (zeros(Float64, n_local, 0), Float64[])
 
 end # module ProcessNoiseModels

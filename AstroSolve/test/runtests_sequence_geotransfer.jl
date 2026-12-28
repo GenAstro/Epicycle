@@ -49,7 +49,7 @@ moi = ImpulsiveManeuver(
 # Define solver variables matching GMAT targeting
 # TOI: Only vary V component (Element1)
 var_toi_v = SolverVariable(
-    calc = ManeuverCalc(toi, sat, DeltaVVector()),
+    calc = Calc(delta_v, toi),
     name = "toi_v",
     lower_bound = [-5.0, 0.0, 0.0],  # Only V component varies significantly
     upper_bound = [5.0, 0.0, 0.0],
@@ -57,7 +57,7 @@ var_toi_v = SolverVariable(
 
 # MCC: Vary V and N components (Element1 and Element2) 
 var_mcc_vn = SolverVariable(
-    calc = ManeuverCalc(mcc, sat, DeltaVVector()),
+    calc = Calc(delta_v, mcc),
     name = "mcc_vn",
     lower_bound = [-2.0, -2.0, -0.001],   # V and N components vary
     upper_bound = [2.0, 2.0, 0.001],
@@ -65,7 +65,7 @@ var_mcc_vn = SolverVariable(
 
 # MOI: Only vary V component (Element1)
 var_moi_v = SolverVariable(
-    calc = ManeuverCalc(moi, sat, DeltaVVector()),
+    calc = Calc(delta_v, moi),
     name = "moi_v", 
     lower_bound = [-2.0, -0.001, -0.001],  # Only V component varies significantly
     upper_bound = [2.0, 0.001, 0.001],
@@ -86,7 +86,7 @@ perigee_radius_con = Constraint(position_magnitude, sat; equals = 42195.0)
 final_sma_con = Constraint(semi_major_axis, sat; equals = 42166.90)
 
 # Event 1: Propagate to Z=0 crossing (equatorial plane)
-prop_to_z_crossing_1_fun() = propagate!(prop, sat, StopAt(sat, PosZ(), 0.0))
+prop_to_z_crossing_1_fun() = propagate!(prop, sat, StopAt(position_z, sat; equals = 0.0))
 prop_to_z_crossing_1_event = Event(
     name = "prop_to_z_crossing_1",
     event = prop_to_z_crossing_1_fun,
@@ -101,7 +101,7 @@ toi_event = Event(
 )
 
 # Event 3: Propagate to apoapsis and check radius constraint
-prop_to_apogee_fun() = propagate!(prop, sat, StopAt(sat, PosDotVel(), 0.0; direction=-1))
+prop_to_apogee_fun() = propagate!(prop, sat, StopAt(position_dot_velocity, sat; equals = 0.0, direction=-1))
 prop_to_apogee_event = Event(
     name = "prop_to_apogee", 
     event = prop_to_apogee_fun,
@@ -109,14 +109,14 @@ prop_to_apogee_event = Event(
 )
 
 # Event 4: Propagate to perigee
-prop_to_perigee_1_fun() = propagate!(prop, sat, StopAt(sat, PosDotVel(), 0.0; direction=1))
+prop_to_perigee_1_fun() = propagate!(prop, sat, StopAt(position_dot_velocity, sat; equals = 0.0, direction=1))
 prop_to_perigee_1_event = Event(
     name = "prop_to_perigee_1",
     event = prop_to_perigee_1_fun,
 )
 
 # Event 5: Propagate to Z=0 crossing again
-prop_to_z_crossing_2_fun() = propagate!(prop, sat, StopAt(sat, PosZ(), 0.0))
+prop_to_z_crossing_2_fun() = propagate!(prop, sat, StopAt(position_z, sat; equals = 0.0))
 prop_to_z_crossing_2_event = Event(
     name = "prop_to_z_crossing_2", 
     event = prop_to_z_crossing_2_fun,
@@ -131,7 +131,7 @@ mcc_event = Event(
 )
 
 # Event 7: Propagate to perigee and check constraints
-prop_to_perigee_2_fun() = propagate!(prop, sat, StopAt(sat, PosDotVel(), 0.0; direction=1))
+prop_to_perigee_2_fun() = propagate!(prop, sat, StopAt(position_dot_velocity, sat; equals = 0.0, direction=1))
 prop_to_perigee_2_event = Event(
     name = "prop_to_perigee_2",
     event = prop_to_perigee_2_fun,

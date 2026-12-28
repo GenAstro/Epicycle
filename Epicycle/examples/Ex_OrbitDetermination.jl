@@ -8,7 +8,6 @@
 #' reports the recovered state error and posterior uncertainty.
 
 using Epicycle
-using LinearAlgebra
 
 #' ## Configuration
 #'
@@ -35,7 +34,7 @@ epoch   = Time("2020-03-01T00:00:00.000", TT(), ISOT())
 y_truth = [6878.137, 0.0, 0.0, 0.0, 4.71754, 5.99820]
 truth = Spacecraft(state = CartesianState(copy(y_truth)),
                    time = epoch,
-                   name = "Sat (truth)")
+                   name = "Sat")
 
 #' ## Simulate the tracking data
 #'
@@ -46,9 +45,9 @@ tracking(sc) = AbstractMeasurement[
     TwoWayRange(SignalPath(station, sc, station);   noise = MeasurementNoise(15.0e-3)),
     TwoWayDoppler(SignalPath(station, sc, station); noise = MeasurementNoise(2.0e-5))]
 
-# Simulate six hours of tracking data
-# TODO - interface cleanup
-records = simulate(tracking(truth), truth, propagator(), 30.0:30.0:21600.0; seed = 42)
+# Simulate a measurement every 30 seconds for six hours
+stop = Time("2020-03-01T06:00:00.000", TT(), ISOT())
+observations = simulate(tracking(truth), propagator(); span = (epoch, stop), dt = 30.0, seed = 42)
 
 #' ## Run the batch least squares estimator
 #'
@@ -57,12 +56,12 @@ records = simulate(tracking(truth), truth, propagator(), 30.0:30.0:21600.0; seed
 guess = y_truth .+ [1.0, -1.0, 0.5, 1e-3, -1e-3, 5e-4]
 sat   = Spacecraft(state = CartesianState(copy(guess)), 
                    time = epoch,
-                   name = "Sat (estimate)")
+                   name = "Sat")
 
 # Vary the spacecraft state with its a priori covariance
 y0 = Vary(state, sat; 
           guess = guess, 
-          covariance = Diagonal([1e2, 1e2, 1e2, 1e-2, 1e-2, 1e-2]))
+          sigma = [10.0, 10.0, 10.0, 0.1, 0.1, 0.1])
 
 # Build the estimation problem
 problem = ODProblem(spacecraft = sat, 
@@ -71,11 +70,11 @@ problem = ODProblem(spacecraft = sat,
                     solve_for = [y0])
 
 # Solve with batch least squares
-fit = solve!(problem, records; method = Batch(n_iters = 10, tol = 1e-9, verbose = true))
+fit = solve!(problem, observations; method = Batch(iterations = 10))
 
 # Report the solution, errors, and computed posterior covariance
-err = fit.X_hat .- y_truth
-println("records        : ", length(records))
+err = fit.estimate .- y_truth
+println("observations   : ", length(observations))
 println("position error : ", round.(err[1:3] .* 1e3, digits = 2), " m")
 println("velocity error : ", round.(err[4:6] .* 1e6, digits = 2), " mm/s")
 println("formal sigma   : ", round.(fit.sigma[1:3] .* 1e3, digits = 2), " m")
@@ -83,13 +82,13 @@ println("formal sigma   : ", round.(fit.sigma[4:6] .* 1e6, digits = 2), " mm/s")
 
 #' ## Plot the Residuals
 #'
-#' `fit.residuals` holds one vector per observation, in the order the records were supplied, so
-#' the residuals split by measurement type the same way the records do.
+#' `fit.residuals` holds one value per observation, in the order the observations were supplied, so the
+#' residuals split by measurement type the same way the observations do.
 
 # Split the converged residuals and their times by measurement type
-hours   = [r.t_receive - epoch for r in records] ./ 3600
-resid   = [r[1] for r in fit.residuals]
-is_rng  = [r.measurement_type === :RANGE for r in records]
+hours   = [r.epoch - epoch for r in observations] .* 24    # a time difference is in days
+resid   = fit.residuals
+is_rng  = [r isa TwoWayRangeObservation for r in observations]
 
 # Plot the range residuals in metres
 xyplot("Batch Range Residuals", hours[is_rng], resid[is_rng] .* 1e3;

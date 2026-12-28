@@ -1,15 +1,13 @@
 # Copyright (C) 2026 Gen Astro LLC
 # SPDX-License-Identifier: LicenseRef-GenAstro-SourceAvailable-1.0
 
-# A local static file server, on Sockets alone so the package takes no HTTP dependency.
-#
-# The dashboard cannot run from file:// — browsers block fetch there — so the served directory
-# is a Scratch space the package writes into and the browser reads from over 127.0.0.1.
+# The dashboard's server: started on the first plot, in a process of its own (file_server.jl),
+# serving a Scratch space the package writes into and the page reads from over 127.0.0.1. The
+# dashboard cannot run from file:// — browsers block fetch there.
 
 mutable struct ServerHandle
     port::Int
-    socket::Sockets.TCPServer
-    task::Task
+    process::Base.Process
 end
 
 const _SERVER  = Ref{Union{Nothing, ServerHandle}}(nothing)
@@ -17,7 +15,8 @@ const _ASSETS  = Ref{Union{Nothing, String}}(nothing)
 
 # Whether anyone is watching is a question, not something to remember. The page polls several
 # times a second, so a recent request means a live viewer and a long silence means the tab was
-# closed. Remembering that we once opened one is what left a closed window unreopened.
+# closed. Remembering that we once opened one is what left a closed window unreopened. The server
+# process sees the requests; `_refresh_last_request!` asks it when they were.
 const _LAST_REQUEST = Ref(0.0)
 const _LAST_OPEN    = Ref(0.0)
 
@@ -25,13 +24,13 @@ const VIEWER_TIMEOUT = Ref(4.0)    # no request in this long: nobody is looking
 const OPEN_GRACE     = Ref(15.0)   # a tab existed and went away: allow this long before another
 const COLD_GRACE     = Ref(120.0)  # nothing has ever connected: a browser can be slow to start
 
-"""Set false to stop plots opening a browser tab. On by default; tests and scripts turn it off."""
+"""Set false to stop plots opening a dashboard tab. On by default; tests and scripts turn it off."""
 const AUTO_OPEN = Ref(true)
 
 """
     auto_open!(on::Bool)
 
-Whether drawing opens a browser tab when none is watching. On by default.
+Whether drawing opens a dashboard tab when none is watching. On by default.
 """
 auto_open!(on::Bool) = (AUTO_OPEN[] = on)
 
@@ -62,21 +61,12 @@ function stage_assets(dir::AbstractString)
     return dir
 end
 
-const _MIME = Dict(".html" => "text/html; charset=utf-8",
-                   ".js"   => "text/javascript; charset=utf-8",
-                   ".css"  => "text/css; charset=utf-8",
-                   ".json" => "application/json; charset=utf-8",
-                   ".czml" => "application/json; charset=utf-8",
-                   ".jpg"  => "image/jpeg",
-                   ".png"  => "image/png",
-                   ".glb"  => "model/gltf-binary")
-
-content_type(path) = get(_MIME, lowercase(splitext(path)[2]), "application/octet-stream")
+const FILE_SERVER = joinpath(@__DIR__, "file_server.jl")
 
 """Start the server if it is not already up, and return its handle."""
 function ensure_server()
     h = _SERVER[]
-    h === nothing || return h
+    h === nothing || !process_running(h.process) || return h
 
     dir = assets_dir()
 
@@ -87,10 +77,16 @@ function ensure_server()
     atomic_write(joinpath(dir, "dashboard.json"), "{\"panels\":[]}")
     atomic_write(joinpath(dir, NARRATION_FILE), "{}")      # nor an earlier session's caption
     sweep_narration_files()
+    _LAST_MANIFEST[] = ""
 
-    socket, port = _listen_on_free_port()
-    task = @async _serve(socket, dir)
-    h = ServerHandle(port, socket, task)
+    # The server needs only Sockets, so it starts in under a second. Its standard input is ours:
+    # when this session exits, the pipe closes and the server goes with it.
+    cmd = `$(Base.julia_cmd()) --startup-file=no --history-file=no $FILE_SERVER $dir`
+    process = open(pipeline(cmd; stderr = stderr); read = true, write = true)
+    line = readline(process)
+    port = tryparse(Int, strip(line))
+    port === nothing && error("EpicycleIO: the dashboard server did not start; it said: ", repr(line))
+    h = ServerHandle(port, process)
     _SERVER[] = h
     # A restart after close_dashboard: the panels this session holds were swept with the files
     # above, so every one is published again, not only the one whose plot started the server.
@@ -101,80 +97,25 @@ function ensure_server()
     return h
 end
 
-# A fixed range, so a dashboard left open from an earlier session usually finds the same address
-# and a bookmarked URL keeps working. Nothing is special about these numbers beyond being high,
-# unassigned, and clear of the ports the common local dev servers take.
-const PORT_RANGE = 8731:8780
-
-function _listen_on_free_port()
-    for port in PORT_RANGE
+# Ask the server when a page last asked it for anything.
+function _refresh_last_request!()
+    h = _SERVER[]
+    h === nothing && return nothing
+    age = try
+        sock = Sockets.connect(Sockets.localhost, h.port)
         try
-            return Sockets.listen(Sockets.localhost, port), port
-        catch e
-            # Already taken — try the next one. Anything else is a real problem with the
-            # machine's networking and should be seen rather than scanned past fifty times.
-            e isa Base.IOError || rethrow()
-        end
-    end
-    socket = Sockets.listen(Sockets.localhost, 0)      # let the OS pick
-    return socket, Int(Sockets.getsockname(socket)[2])
-end
-
-function _serve(socket, dir)
-    while isopen(socket)
-        conn = try
-            Sockets.accept(socket)
-        catch e
-            e isa Base.IOError || rethrow()
-            break                       # socket closed while we were waiting
-        end
-        @async try
-            _handle(conn, dir)
-        catch e
-            # A browser hanging up mid-response is ordinary and says nothing. Anything else is a
-            # fault in our own handling, and swallowing it silently would make the page simply
-            # stop working with nothing anywhere to say why.
-            if !(e isa Base.IOError || e isa EOFError)
-                @warn "EpicycleIO: failed to serve a request" exception = (e, catch_backtrace())
-            end
+            write(sock, "GET /_last_request HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            raw = read(sock, String)
+            parse(Float64, last(split(raw, "\r\n\r\n"; limit = 2)))
         finally
-            close(conn)
+            close(sock)
         end
+    catch e
+        e isa Base.IOError || e isa ArgumentError || rethrow()
+        return nothing                  # a server that does not answer is one ensure_server restarts
     end
-end
-
-function _handle(conn, dir)
-    _LAST_REQUEST[] = time()
-    line = readline(conn)
-    isempty(line) && return
-    parts = split(line)
-    length(parts) >= 2 || return
-    target = parts[2]
-
-    while true                          # discard headers
-        h = readline(conn)
-        (isempty(h) || h == "\r") && break
-    end
-
-    path = split(target, '?')[1]
-    path = path == "/" ? "/dashboard.html" : path
-    name = basename(path)               # no directory traversal: filename only
-
-    file = joinpath(dir, name)
-    if isfile(file)
-        body = read(file)
-        write(conn, "HTTP/1.1 200 OK\r\n",
-                    "Content-Type: ", content_type(file), "\r\n",
-                    "Content-Length: ", string(length(body)), "\r\n",
-                    "Cache-Control: no-store\r\n",
-                    "Access-Control-Allow-Origin: *\r\n\r\n")
-        write(conn, body)
-    else
-        body = "not found: $name"
-        write(conn, "HTTP/1.1 404 Not Found\r\n",
-                    "Content-Type: text/plain\r\n",
-                    "Content-Length: ", string(length(body)), "\r\n\r\n", body)
-    end
+    _LAST_REQUEST[] = age < 0 ? 0.0 : time() - age
+    return nothing
 end
 
 """
@@ -193,7 +134,7 @@ end
     open_dashboard()
     open_dashboard(panel, more...)
 
-Open the dashboard in a browser tab.
+Open the dashboard: in an editor tab in the VS Code Julia REPL, in a browser tab anywhere else.
 
 With no arguments you get every panel. Naming panels opens a tab showing only those, which is
 how you spread twelve plots across a few windows without splitting where they live:
@@ -204,14 +145,15 @@ open_dashboard("Porkchop")                                  # one plot, full siz
 ```
 
 The panels are still one set on one server. A scoped tab is a view of it, so a panel that
-several tabs show updates in all of them.
+several tabs show updates in all of them. In VS Code, opening the same panels again brings their
+tab back rather than adding another.
 
 # Arguments
 - `titles`: the panels to show. With none, the tab shows every panel.
 
 # Notes
-Opens a tab through the operating system's usual handler. If that fails — no browser, or a
-headless machine — you get a warning carrying the URL rather than an error, because failing to
+A browser tab opens through the operating system's usual handler. If that fails — no browser, or
+a headless machine — you get a warning carrying the URL rather than an error, because failing to
 open a window is not a reason to stop a run.
 
 # Returns
@@ -219,6 +161,37 @@ open a window is not a reason to stop a run.
 """
 function open_dashboard(titles::AbstractString...)
     url = dashboard_url(titles...)
+    _show_in_vscode(titles) || _open_browser(url)
+    _LAST_OPEN[] = time()
+    return nothing
+end
+
+# The Julia extension shows HTML given this MIME type in an editor tab of its own, one per id. The
+# tab holds the page rather than its address, so the page is told where its server is (`<base>`)
+# and which panels to draw.
+function _show_in_vscode(titles)
+    isdefined(Main, :VSCodeServer) || return false
+    ids = panel_id.(collect(titles))
+    title = isempty(titles) ? "Epicycle" : "Epicycle: " * join(titles, ", ")
+    id = "epicycle-dashboard" * (isempty(ids) ? "" : "-" * join(ids, "-"))
+    try
+        display(MIME("application/vnd.julia-vscode.custompane+html;id=$id;title=\"$title\""), vscode_page(ids))
+        return true
+    catch e
+        e isa MethodError || rethrow()
+        return false
+    end
+end
+
+"""The dashboard page as a VS Code tab holds it: told its server's address and its panels."""
+function vscode_page(ids = String[])
+    page = read(joinpath(assets_dir(), "dashboard.html"), String)
+    setup = "<base href=\"http://127.0.0.1:$(ensure_server().port)/\" />\n" *
+            (isempty(ids) ? "" : "<script>window.DASHBOARD_PANELS = $(JSON.json(join(ids, ",")));</script>\n")
+    return replace(page, "<head>" => "<head>\n" * setup; count = 1)
+end
+
+function _open_browser(url)
     try
         if Sys.iswindows()
             run(`cmd /c start "" $url`; wait = false)
@@ -230,8 +203,6 @@ function open_dashboard(titles::AbstractString...)
     catch e
         @warn "EpicycleIO: could not open a browser. Go to $url yourself." exception = e
     end
-    _LAST_OPEN[] = time()
-    return nothing
 end
 
 """
@@ -256,8 +227,14 @@ function wants_browser()
     return now - _LAST_OPEN[] >= OPEN_GRACE[]
 end
 
+const _LAST_ASKED = Ref(0.0)
+
 function ensure_browser()
     AUTO_OPEN[] || return nothing
+    if time() - _LAST_ASKED[] > 0.5                # a plot drawn trace by trace asks once
+        _LAST_ASKED[] = time()
+        _refresh_last_request!()
+    end
     wants_browser() && open_dashboard()
     return nothing
 end
@@ -285,13 +262,9 @@ close_dashboard()
 function close_dashboard()
     h = _SERVER[]
     h === nothing && return nothing
-    try
-        close(h.socket)
-    catch e
-        # Already closed is not a failure to close. Anything else is worth knowing about, even
-        # though we go on to forget the handle either way.
-        e isa Base.IOError || rethrow()
-    end
+    close(h.process)                    # the server exits when its input closes
+    timedwait(() -> !process_running(h.process), 5.0) === :ok || kill(h.process)
+    _LAST_ASKED[] = 0.0
     _SERVER[] = nothing
     _LAST_REQUEST[] = 0.0
     _LAST_OPEN[] = 0.0

@@ -17,7 +17,7 @@ using AstroFrames
 using AstroModels: Spacecraft, to_posvel, set_posvel!, total_mass, notify_once!
 using AstroModels: HistorySegment, SpacecraftHistory, push_segment!
 
-export ImpulsiveManeuver, maneuver!
+export ImpulsiveManeuver, maneuver!, DeltaV
 import AstroFrames: AbstractAxes, VNB, Inertial
 
 """
@@ -144,6 +144,36 @@ Arguments
 get_deltav_elements(m::ImpulsiveManeuver) = (m.element1, m.element2, m.element3)
 
 """
+    DeltaV <: AbstractParamTag
+
+Tag identifying the three delta-v components of an `ImpulsiveManeuver`, in its own axes and in
+km/s. `get_field(m, DeltaV())` reads them as a vector and `set_field!(m, DeltaV(), v)` writes them,
+so a `ModelVariable(m, DeltaV())` is the burn an estimator varies.
+
+# Example
+```jldoctest
+using AstroManeuvers, AstroFrames, EpicycleBase
+m = ImpulsiveManeuver(axes = VNB(), element1 = 0.002, element3 = 0.001)
+get_field(m, DeltaV())
+
+# output
+3-element Vector{Float64}:
+ 0.002
+ 0.0
+ 0.001
+```
+"""
+struct DeltaV <: EpicycleBase.AbstractParamTag end
+EpicycleBase.get_field(m::ImpulsiveManeuver, ::DeltaV) = [m.element1, m.element2, m.element3]
+function EpicycleBase.set_field!(m::ImpulsiveManeuver, ::DeltaV, v::AbstractVector)
+    length(v) == 3 || throw(ArgumentError("DeltaV has 3 components; got $(length(v))"))
+    setfield!(m, :element1, oftype(m.element1, v[1]))
+    setfield!(m, :element2, oftype(m.element2, v[2]))
+    setfield!(m, :element3, oftype(m.element3, v[3]))
+    return nothing
+end
+
+"""
     rot_mat_axes_to_inertial(::VNB, posvel) -> 3x3
 
 Return the DCM from the maneuver frame to inertial.
@@ -164,16 +194,43 @@ end
 
 """
     get_deltav_inertial(m::ImpulsiveManeuver, sc) -> (dvi, dvj, dvk)
+    get_deltav_inertial(m::ImpulsiveManeuver, posvel) -> (dvi, dvj, dvk)
 
-Returns maneuver components in the inertial frame.
+Returns maneuver components in the inertial axes `posvel` (or the spacecraft's state) is
+expressed in. The axes must be inertial; `maneuver!` handles a spacecraft in rotating axes.
 """
-function get_deltav_inertial(m::ImpulsiveManeuver, sc)
-    posvel = to_posvel(sc)
+get_deltav_inertial(m::ImpulsiveManeuver, sc::Spacecraft) = get_deltav_inertial(m, to_posvel(sc))
+
+function get_deltav_inertial(m::ImpulsiveManeuver, posvel::AbstractVector)
     R = rot_mat_axes_to_inertial(m.axes, posvel)
     T = eltype(posvel)
     dv_vec = T[m.element1, m.element2, m.element3]
     dv_inertial = R * dv_vec
     return Tuple(dv_inertial)
+end
+
+# Axes a burn can be applied in directly: inertial, or quasi-inertial with a frame rate (precession
+# and nutation) far too small to matter to an impulsive burn. Any other axes, body-fixed ones
+# above all, are rotated to ICRF for the burn and back. The list is positive so that axes added
+# later, here or in Enterprise, take the rotation, which is right for any axes.
+_burns_in_place(::AbstractAxes) = false
+_burns_in_place(::Union{ICRF, GCRF, MJ2000Eq, MJ2000Ec, MODEq, TODEq, MODEc, TODEc, CIRS, TEME}) = true
+
+# The burn's Δv in the spacecraft's own axes. A burn is defined against inertial velocity, so
+# for a spacecraft held in rotating axes the state is taken to ICRF about the same origin, the
+# Δv is formed there (VNB from the inertial velocity; `Inertial()` components as ICRF), and the
+# Δv is rotated back. Position is unchanged by an impulse, so the frame-rate terms of the
+# velocity transformation cancel and the Δv rotates as a plain vector.
+function _deltav_in_spacecraft_axes(m::ImpulsiveManeuver, sc::Spacecraft, posvel::AbstractVector)
+    axes = sc.coord_sys.axes
+    _burns_in_place(axes) && return collect(get_deltav_inertial(m, posvel))
+    needs_reference_orbit(axes) && throw(ArgumentError(
+        "maneuver!: spacecraft \"$(sc.name)\" is held in $(nameof(typeof(axes))) axes, which " *
+        "are relative to another orbit. Express it in inertial or body-fixed axes to burn."))
+    icrf = CoordinateSystem(sc.coord_sys.origin, ICRF())
+    posvel_icrf = to_vector(CartesianState(Coordinate(Coordinate(posvel, sc.coord_sys, sc.time), icrf)))
+    R = axes_rotation(axes, ICRF(), sc.time)[1:3, 1:3]   # spacecraft axes → ICRF
+    return transpose(R) * collect(get_deltav_inertial(m, posvel_icrf))
 end
 
 """
@@ -275,8 +332,12 @@ Arguments
 - m::ImpulsiveManeuver     Maneuver definition (axes, Δv components, g0, Isp)
 
 # Notes:
-- Model updates spacecraft velocity, mass, and history. 
+- Model updates spacecraft velocity, mass, and history.
 - In places updates to spacecraft are performed.
+- A burn acts on inertial velocity, whatever axes the spacecraft is held in. For a spacecraft
+  in inertial axes, `Inertial()` components are in those axes. For one in rotating axes, such
+  as ITRF, the burn is formed in ICRF about the same origin: `VNB()` from the inertial velocity,
+  `Inertial()` components as ICRF. The resulting Δv is then expressed in the spacecraft's axes.
 
 # Returns
 - sc::Spacecraft  The same spacecraft instance with updated state, mass, and history
@@ -305,9 +366,8 @@ end
 const _RECORDER = Ref{Any}(nothing)
 
 function _maneuver_now!(sc::Spacecraft, m::ImpulsiveManeuver)
-    Δv_inertial = get_deltav_inertial(m, sc)
     state = to_posvel(sc)
-    state[4:6] .+= Δv_inertial
+    state[4:6] .+= _deltav_in_spacecraft_axes(m, sc, state)
     set_posvel!(sc, state)
     consume_fuel!(m, sc)
     push_history_segment!(sc, m)

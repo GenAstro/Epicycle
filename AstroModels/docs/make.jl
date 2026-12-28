@@ -15,22 +15,31 @@ makedocs(;
         edit_link="main",
         assets=String[],
         sidebar_sitename=false,
+        collapselevel=1,            # Spacecraft and Ground Station fold until opened
     ),
     pages=[
-        "QuickStart" => "index.md",
+        "Quick Start" => "index.md",
         "Spacecraft" => [
             "Overview" => "spacecraft.md",
-            "Time" => "spacecraft_time.md",
             "State" => "spacecraft_state.md",
+            "Time" => "spacecraft_time.md",
             "Coordinate System" => "spacecraft_coord_sys.md",
             "Mass" => "spacecraft_mass.md",
+            "Drag and SRP Geometry" => "spacecraft_geometry.md",
+            "Transponders" => "spacecraft_transponders.md",
             "CAD Model" => "spacecraft_cad_model.md",
             "History" => "history.md",
         ],
+        "Ground Station" => [
+            "Overview" => "ground_station.md",
+            "Displacement" => "ground_station_displacement.md",
+            "Atmospheric Delay" => "ground_station_delay.md",
+        ],
+        "Solve-for Parameters" => "solve_for.md",
         "Reference" => "reference.md",
     ],
-    warnonly=[:missing_docs, :cross_references],   # doctests and examples are fatal
-    checkdocs=:none,       # Skip docstring completeness checks
+    warnonly=Symbol[],     # a broken reference, a failing doctest or an undocumented export fails the build
+    checkdocs=:exports,
     linkcheck=false        # Skip external link checking
 )
 

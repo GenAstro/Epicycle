@@ -4,7 +4,8 @@
 """
     JacobianConfig(; partial_y = false, partial_p = ModelVariable[])
 
-Declares which Jacobian blocks to compute.  Does not allocate any result storage.
+Select the state and parameter derivatives to compute. Allocate their storage separately with
+[`JacobianResult`](@ref).
 
 # Fields
 - `partial_y::Bool`                     — request df/dy (n×n state Jacobian)
@@ -56,8 +57,9 @@ function DispatchPlan(forces::ForceModel, cfg::JacobianConfig,
 
         for mv in cfg.partial_p
             GT = typeof(mv.tag)
-            if hasmethod(param_jac!,
-                    Tuple{Vector{Float64}, FT, GT, TT, AbstractVector, TS})
+            # A scalar parameter's method takes a 6-vector; a vector parameter's a 6 × width matrix.
+            if hasmethod(param_jac!, Tuple{Vector{Float64}, FT, GT, TT, AbstractVector, TS}) ||
+               hasmethod(param_jac!, Tuple{Matrix{Float64}, FT, GT, TT, AbstractVector, TS})
                 push!(analytic_param, (FT, GT))
             end
         end
@@ -69,17 +71,18 @@ end
 """
     JacobianResult
 
-Pre-allocated container for one Jacobian evaluation.  Allocate once via
-`JacobianResult(cfg; n_state, forces, sc, t_example)` at problem setup, then
-reuse across all ODE steps via `eval_jacobian!`.
+Reusable storage for the derivatives requested by a `JacobianConfig`. Allocate it with
+`JacobianResult(cfg; n_state, forces, sc, t_example)`, then pass it to `eval_jacobian!` for
+each evaluation.
 
-The `DispatchPlan` is built at construction time via `hasmethod` — zero cost
-per ODE step.
+Available derivative methods are identified when the result is constructed. The stored plan
+selects registered methods or differentiation fallbacks during evaluation.
 
 # Fields
 - `config::JacobianConfig`
 - `partial_y::Matrix{Float64}`                       — df/dy (n×n)
-- `partial_p::Dict{ModelVariable, Vector{Float64}}`  — df/dp_i (n×1) per variable
+- `partial_p::Dict{ModelVariable, Array{Float64}}`   — df/dp_i per variable: a vector of length n
+  for a scalar parameter, an n × width matrix for a vector one
 - `plan::DispatchPlan`                               — analytic vs. AD routing
 - `context::ForceContext`                            — shared epoch, rotations and ephemeris for
   callers that do not pass their own
@@ -87,10 +90,16 @@ per ODE step.
 struct JacobianResult
     config::JacobianConfig
     partial_y::Matrix{Float64}
-    partial_p::Dict{ModelVariable, Vector{Float64}}
+    partial_p::Dict{ModelVariable, Array{Float64}}
     plan::DispatchPlan
     context::ForceContext
 end
+
+# A parameter's width: the length of its value. A scalar parameter's partial is a vector, which
+# every force's analytic method was written for; a vector parameter's is a matrix with one column
+# per component.
+_param_width(mv::ModelVariable) = length(get_field(mv))
+_param_buffer(mv::ModelVariable, n_state) = (w = _param_width(mv); w == 1 ? zeros(n_state) : zeros(n_state, w))
 
 """
     JacobianResult(cfg; n_state, forces, sc, t_example) -> JacobianResult
@@ -106,8 +115,8 @@ function JacobianResult(cfg::JacobianConfig;
                          t_example)
     partial_y = cfg.partial_y ? zeros(n_state, n_state) :
                                 Matrix{Float64}(undef, 0, 0)
-    partial_p = Dict{ModelVariable, Vector{Float64}}(
-        mv => zeros(n_state) for mv in cfg.partial_p)
+    partial_p = Dict{ModelVariable, Array{Float64}}(
+        mv => _param_buffer(mv, n_state) for mv in cfg.partial_p)
     plan = DispatchPlan(forces, cfg, sc, t_example)
     return JacobianResult(cfg, partial_y, partial_p, plan, ForceContext())
 end
@@ -131,33 +140,46 @@ end
 # Param fallback: central FD on accel_eval! for this force/tag pair only.
 # Used when no param_jac! method is registered and no kernel is available to
 # inject a Dual.  Correct but approximate — register param_jac! for production.
+# A vector parameter is differenced one component at a time, into the matrix's columns.
 function _param_jac_fd!(out, force, mv::ModelVariable, t, y::AbstractVector,
                          sc::Spacecraft, params = [])
-    out .+= _central_difference(mv.model, mv.tag) do
-        acc = zeros(length(y))
-        accel_eval!(force, t, y, acc, sc, params)
-        acc
+    accel() = (acc = zeros(length(y)); accel_eval!(force, t, y, acc, sc, params); acc)
+    if out isa AbstractVector
+        out .+= _central_difference(accel, mv.model, mv.tag)
+    else
+        for j in 1:size(out, 2)
+            out[:, j] .+= _central_difference(accel, mv.model, mv.tag, j)
+        end
     end
     return nothing
 end
 
-# Central difference of `f()` with respect to the scalar field `tag` on `model`. The one
-# implementation behind the parameter-Jacobian fallback and `fd_differentiate_wrt`.
+# Central difference of `f()` with respect to the scalar field `tag` on `model`, or to component
+# `j` of a vector field. The one implementation behind the parameter-Jacobian fallback and
+# `fd_differentiate_wrt`.
 #
 # h = cbrt(eps) · max(1, |p₀|) balances truncation against round-off for a second-order central
 # difference on a well-scaled parameter. The field is restored in `finally`, so a model that
 # throws mid-evaluation does not leave the caller's model perturbed by h.
-function _central_difference(f, model, tag::AbstractVarTag)
+function _central_difference(f, model, tag::AbstractVarTag, j::Union{Nothing,Int} = nothing)
     p0 = get_field(model, tag)
-    h  = cbrt(eps(Float64)) * max(1.0, abs(p0))
+    put!(v) = _write_field!(model, tag, v)
+    x0 = j === nothing ? p0 : p0[j]
+    h  = cbrt(eps(Float64)) * max(1.0, abs(x0))
+    shifted(δ) = j === nothing ? p0 + δ : (p = copy(p0); p[j] += δ; p)
     try
-        set_field!(model, tag, p0 + h);  f_plus  = f()
-        set_field!(model, tag, p0 - h);  f_minus = f()
+        put!(shifted(h));   f_plus  = f()
+        put!(shifted(-h));  f_minus = f()
         return (f_plus .- f_minus) ./ (2h)
     finally
-        set_field!(model, tag, p0)
+        put!(p0)
     end
 end
+
+# Mass has no public setter, because with tanks a total would not say which one changed. A
+# difference only needs the total that the forces read, and puts it back.
+_write_field!(model, tag, v) = set_field!(model, tag, v)
+_write_field!(sc::Spacecraft, ::Mass, v) = setfield!(sc, :mass, oftype(total_mass(sc), v))
 
 # ---------------------------------------------------------------------------
 # eval_jacobian! — primary in-place entry point
@@ -170,9 +192,8 @@ In-place Jacobian evaluation.  For each force:
   • Calls `state_jac!`  if registered (analytic), else `ForwardDiff.jacobian`.
   • Calls `param_jac!`  if registered (analytic), else central-FD fallback.
 
-Registration is detected once at `JacobianResult` construction via `hasmethod`, so no method
-lookup happens per ODE step. The result arrays are reused; the automatic-differentiation and
-finite-difference fallbacks still allocate on each call.
+Available methods are identified when `JacobianResult` is constructed. The result arrays are
+reused; the automatic-differentiation and finite-difference fallbacks still allocate on each call.
 
 Every force is evaluated with one shared `ForceContext`, so the epoch conversion, body rotations
 and ephemeris positions at `t` are computed once for the whole Jacobian. A caller that already
@@ -207,13 +228,14 @@ function eval_accel_and_jacobian!(acc::AbstractVector, result::JacobianResult, f
     one = zeros(eltype(acc), length(acc))
     for force in fm.forces
         fill!(one, 0.0)
+        tf = _piece_time(force, t, params)
         if result.config.partial_y && typeof(force) in result.plan.combined
-            accel_and_jac!(one, result.partial_y, force, t, y, sc, params)
+            accel_and_jac!(one, result.partial_y, force, tf, y, sc, params)
         else
-            accel_eval!(force, t, y, one, sc, params)
-            _state_partials!(result, force, t, y, sc, params)
+            accel_eval!(force, tf, y, one, sc, params)
+            _state_partials!(result, force, tf, y, sc, params)
         end
-        _param_partials!(result, force, t, y, sc, params)
+        _param_partials!(result, force, tf, y, sc, params)
         acc[4:6] .+= one[4:6]
     end
     return _finish_jacobian!(result)
@@ -245,12 +267,16 @@ function _state_partials!(result::JacobianResult, force, t, y, sc, params)
 end
 
 # B_i = ∂f/∂p_i from one force: its param_jac! for the tag when it has one, else central differences.
+# A parameter that belongs to a force, such as an empirical acceleration's coefficients, moves that
+# force alone; another force of the same type in the model has its own parameter and contributes
+# nothing here. A parameter of a spacecraft or a body can move several forces.
 function _param_partials!(result::JacobianResult, force, t, y, sc, params)
     FT = typeof(force)
     for mv in result.config.partial_p
+        mv.model isa OrbitODE && mv.model !== force && continue
         out = result.partial_p[mv]
         if (FT, typeof(mv.tag)) in result.plan.analytic_param
-            _param_jac_ctx!(out, force, mv.tag, t, y, sc, params)
+            _param_jac_of!(out, force, mv.model, mv.tag, t, y, sc, params)
         else
             _param_jac_fd!(out, force, mv, t, y, sc, params)
         end
@@ -269,7 +295,8 @@ function _finish_jacobian!(result::JacobianResult)
         end
     end
     for mv in result.config.partial_p
-        result.partial_p[mv][1:3] .= 0.0
+        B = result.partial_p[mv]
+        B isa AbstractVector ? (B[1:3] .= 0.0) : (B[1:3, :] .= 0.0)
     end
     return result
 end
@@ -306,7 +333,7 @@ function _eval_all!(fm::ForceModel, t, y, acc, sc, params = [])
     one = zeros(eltype(acc), length(acc))
     for force in fm.forces
         fill!(one, 0.0)
-        accel_eval!(force, t, y, one, sc, params)
+        accel_eval!(force, _piece_time(force, t, params), y, one, sc, params)
         acc[4:6] .+= one[4:6]
     end
     return acc
@@ -342,8 +369,8 @@ The derivative as a vector, the length of `rhs_fn()` or of `y`.
 # Examples
 ```julia
 using AstroProp, AstroUniverse
-body = CelestialBody("Earth", 398600.4415, 6378.137, 1/298.257223563, 399)
-fd_differentiate_wrt(() -> [2.0 * body.mu], body, Mu())    # ≈ [2.0]
+phobos = CelestialBody(name = "Phobos", mu = 7.11e-4, equatorial_radius = 11.08, naifid = 401)
+fd_differentiate_wrt(() -> [2.0 * phobos.mu], phobos, Mu())    # ≈ [2.0]
 ```
 """
 fd_differentiate_wrt(rhs_fn, model, tag::AbstractVarTag) = _central_difference(rhs_fn, model, tag)

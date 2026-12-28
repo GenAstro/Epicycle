@@ -200,16 +200,16 @@ function _act_targeting()
 
         toi_event = Event(name = "Transfer orbit insertion",
                           event = () -> maneuver!(sat, toi),
-                          vars = [SolverVariable(calc = ManeuverCalc(toi, sat, DeltaVVector()),
+                          vars = [SolverVariable(calc = Calc(delta_v, toi),
                                                  name = "toi", lower_bound = [0.0, 0.0, 0.0],
                                                  upper_bound = [2.5, 0.0, 0.0])],
                           funcs = [])
         coast_event = Event(name = "Coast to apoapsis",
                             event = () -> propagate!(prop, sat,
-                                                     StopAt(sat, PosDotVel(), 0.0; direction = -1)))
+                                                     StopAt(position_dot_velocity, sat; equals = 0.0, direction = -1)))
         moi_event = Event(name = "Mission orbit insertion",
                           event = () -> maneuver!(sat, moi),
-                          vars = [SolverVariable(calc = ManeuverCalc(moi, sat, DeltaVVector()),
+                          vars = [SolverVariable(calc = Calc(delta_v, moi),
                                                  name = "moi", lower_bound = [0.0, 0.0, 0.0],
                                                  upper_bound = [3.0, 0.0, 0.0])],
                           funcs = [Constraint(position_magnitude, sat; equals = 45000.0),
@@ -407,7 +407,7 @@ function _act_estimation()
         truth = Spacecraft(state = CartesianState(copy(OD_TRUTH)), time = t0,
                            coord_sys = CoordinateSystem(earth, ICRF()), name = "Sat")
         rng = MersenneTwister(2010)
-        observations = ObservationRecord[]
+        observations = AbstractObservation[]
         truth_at = Dict{Int, Vector{Float64}}()          # seconds from epoch => true state
         for k in 1:round(Int, OD_ARC_HOURS * 3600 / OD_CADENCE_S)
             propagate!(prop, truth, StopAt(truth, PropDurationSeconds(), OD_CADENCE_S))
@@ -418,18 +418,17 @@ function _act_estimation()
                 AstroModels.is_visible(gs, y[1:3], truth.time) || continue
                 r_gs, v_gs = get_state(gs, truth.time)
                 ρ = y[1:3] .- r_gs
-                push!(observations, ObservationRecord(:RANGE, t,
+                push!(observations, Observation(TwoWayRange, t,
                     2norm(ρ) + OD_SIGMA_RANGE * randn(rng), gs.name))
-                push!(observations, ObservationRecord(:DOPPLER, t,
-                    2dot(ρ, y[4:6] .- v_gs) / norm(ρ) + OD_SIGMA_DOPPLER * randn(rng), gs.name))
+                push!(observations, Observation(TwoWayDoppler, t,
+                    2dot(ρ, y[4:6] .- v_gs) / norm(ρ) + OD_SIGMA_DOPPLER * randn(rng), gs.name; count_time = 0.0))
             end
         end
 
-        tdm = TrackingDataFile(joinpath(tempdir(), "epicycle_demo_dsn.tdm"))
+        tdm = TDMFile(joinpath(tempdir(), "epicycle_demo_dsn.tdm"))
         write_records(tdm, observations, TDMHeader("2010-06-10T00:00:00", "EPICYCLE DEMO"),
-                      [TDMSegmentMeta(time_system = "TT", participant_1 = gs.name,
-                                      participant_2 = "Sat") for gs in stations])
-        records, _, _ = read_records(tdm)
+                      [TDMSegmentMeta(time_system = "TT", participants = [gs.name, "Sat"]) for gs in stations])
+        records = read_records(tdm)
     end
 
     _fact("observations", string(length(records)))
@@ -437,12 +436,12 @@ function _act_estimation()
     _fact("Doppler noise, 1σ", @sprintf("%.0f", OD_SIGMA_DOPPLER * 1e5); unit = "cm/s")
     _fact("tracking file", basename(tdm.path))
 
-    hours_of(r) = ((r.t_receive.jd1 - t0.jd1) + (r.t_receive.jd2 - t0.jd2)) * 24
+    hours_of(r) = ((r.epoch.jd1 - t0.jd1) + (r.epoch.jd2 - t0.jd2)) * 24
     for gs in stations
-        rs = filter(r -> r.participant_1 == gs.name && r.measurement_type === :RANGE, records)
+        rs = filter(r -> r.participants[1] == gs.name && r isa TwoWayRangeObservation, records)
         isempty(rs) && continue
         f = gs.name == stations[1].name ? plot : plot!
-        f("5 · Tracking data", hours_of.(rs), [r.observed / 2 for r in rs];
+        f("5 · Tracking data", hours_of.(rs), [r.value / 2 for r in rs];
           mode = "markers", name = "$(gs.name) range", marker_size = 5,
           marker_color = _STATION_COLORS[gs.name])
     end
@@ -461,20 +460,20 @@ function _act_estimation()
             [TwoWayDoppler(SignalPath(gs, sc, gs); noise = MeasurementNoise(OD_SIGMA_DOPPLER))
              for gs in stations])
 
-        x0 = Vary(state, sc; guess = y_guess, covariance = Diagonal(OD_PRIOR_SIGMA .^ 2))
+        x0 = Vary(state, sc; guess = y_guess, sigma = OD_PRIOR_SIGMA)
         problem = ODProblem(spacecraft = sc, propagator = prop, measurements = measurements,
                             solve_for = [x0])
-        batch = solve!(problem, records; method = Batch(n_iters = 15, tol = 1e-9))
+        batch = solve!(problem, records; method = Batch(iterations = 15))
     end
 
-    err = batch.X_hat .- OD_TRUTH
-    _fact("iterations", string(batch.iters))
+    err = batch.estimate .- OD_TRUTH
+    _fact("iterations", string(batch.iterations))
     _fact("position error", @sprintf("%.2f", norm(err[1:3]) * 1e3); unit = "m")
     _fact("position formal σ", @sprintf("%.2f", norm(batch.sigma[1:3]) * 1e3); unit = "m")
     _fact("velocity error", @sprintf("%.2f", norm(err[4:6]) * 1e6); unit = "mm/s")
 
-    is_range = [r.measurement_type === :RANGE for r in records]
-    res = [first(v) for v in batch.residuals]
+    is_range = [r isa TwoWayRangeObservation for r in records]
+    res = batch.residuals
     xyplot("5 · Batch residuals", hours_of.(records[is_range]), res[is_range] ./ OD_SIGMA_RANGE;
          mode = "markers", name = "range / σ", marker_size = 5, marker_color = "cyan")
     xyplot!("5 · Batch residuals", hours_of.(records[.!is_range]),
@@ -496,25 +495,26 @@ function _act_estimation()
     @step "Kalman filter with a smoother, iterated over the arc" begin
         sc = Spacecraft(state = CartesianState(copy(y_guess)), time = t0,
                         coord_sys = CoordinateSystem(earth, ICRF()), name = "Sat")
-        x0 = Vary(state, sc; guess = y_guess, covariance = OD_PRIOR_SIGMA .^ 2,
+        x0 = Vary(state, sc; guess = y_guess, sigma = OD_PRIOR_SIGMA,
                   process_noise = DiagonalSNC([0.0, 0.0, 0.0, 1e-12, 1e-12, 1e-12]))
         problem = ODProblem(spacecraft = sc, propagator = prop, measurements = measurements,
                             solve_for = [x0])
-        filtered = solve!(problem, records; method = Sequential(iterations = 3, smoother = RTS()))
+        filtered = solve!(problem, records; method = EKF(iterations = 3, smoother = RTS()))
     end
 
-    ekf, rts = filtered.ekf, filtered.rts
-    filter_hours = [r.t / 3600 for r in ekf.records]
-    filter_err   = [norm(r.y_post[1:3] .- truth_at[round(Int, r.t)][1:3]) * 1e3 for r in ekf.records]
-    smooth_err   = [norm(rts.y_smooth[k][1:3] .- truth_at[round(Int, ekf.records[k].t)][1:3]) * 1e3
-                    for k in eachindex(ekf.records)]
+    # The fit's steps follow the records' order, which the file groups by station; plot in time.
+    seconds_of(r) = round(Int, hours_of(r) * 3600)
+    in_time      = sortperm(records; by = hours_of)
+    filter_hours = [hours_of(records[k]) for k in in_time]
+    filter_err   = [norm(filtered.steps[k].estimate[1:3] .- truth_at[seconds_of(records[k])][1:3]) * 1e3 for k in in_time]
+    smooth_err   = [norm(filtered.steps[k].smoothed[1:3] .- truth_at[seconds_of(records[k])][1:3]) * 1e3 for k in in_time]
     xyplot("5 · Filter and smoother", filter_hours, filter_err;
          name = "filter", line_color = "orange", line_width = 2)
     xyplot!("5 · Filter and smoother", filter_hours, smooth_err;
           name = "smoother", line_color = "cyan", line_width = 3)
     panel!("5 · Filter and smoother"; xaxis_title = "hours",
            yaxis_title = "position error  m", yaxis_type = "log")
-    _fact("filter iterations", string(filtered.iters_run))
+    _fact("filter iterations", string(filtered.iterations))
     _fact("smoothed position error, median",
           @sprintf("%.2f", sort(smooth_err)[cld(length(smooth_err), 2)]); unit = "m")
     _pause(3.0)
@@ -526,22 +526,21 @@ function _act_estimation()
     @step "The filter in a loop, one observation at a time" begin
         sc = Spacecraft(state = CartesianState(copy(y_guess)), time = t0,
                         coord_sys = CoordinateSystem(earth, ICRF()), name = "Sat")
-        x0 = Vary(state, sc; guess = y_guess, covariance = OD_PRIOR_SIGMA .^ 2,
+        x0 = Vary(state, sc; guess = y_guess, sigma = OD_PRIOR_SIGMA,
                   process_noise = DiagonalSNC([0.0, 0.0, 0.0, 1e-12, 1e-12, 1e-12]))
-        problem = ODProblem(spacecraft = sc, propagator = prop, measurements = measurements)
-        dyn, meas, obs_times, obs_data, R = build_od_closures(records, problem)
+        problem = ODProblem(spacecraft = sc, propagator = prop, measurements = measurements,
+                            solve_for = [x0])
 
-        ekf = init_ekf([x0], dyn, meas; model = problem, R = R[1], t0 = 0.0)
+        kf = FilterState(problem)
         hours, error_m, sigma_m = Float64[], Float64[], Float64[]
-        for k in eachindex(obs_times)
-            time_update!(ekf, obs_times[k])
-            measurement_update!(ekf, obs_data[k]; R = R[k])
+        for r in sort(records; by = hours_of)
+            step!(kf, r)
 
             # Everything a controller would need is in hand here: the estimate, its covariance,
             # and the truth this demo happens to know.
-            push!(hours,   obs_times[k] / 3600)
-            push!(error_m, norm(current_state(ekf)[1:3] .- truth_at[round(Int, obs_times[k])][1:3]) * 1e3)
-            push!(sigma_m, 3 * sqrt(sum(diag(current_covariance(ekf))[1:3])) * 1e3)
+            push!(hours,   hours_of(r))
+            push!(error_m, norm(kf.estimate[1:3] .- truth_at[seconds_of(r)][1:3]) * 1e3)
+            push!(sigma_m, 3 * sqrt(sum(diag(kf.covariance)[1:3])) * 1e3)
 
             xyplot("5 · The filter, live", hours, sigma_m;
                  name = "3σ", line_color = "cyan", line_width = 2)
@@ -552,12 +551,9 @@ function _act_estimation()
     end
     panel!("5 · The filter, live"; xaxis_title = "hours", yaxis_title = "position  m",
            yaxis_type = "log")
-    _fact("updates", string(length(obs_times)))
-    _fact("final position error",
-          @sprintf("%.2f", norm(current_state(ekf)[1:3] .- truth_at[round(Int, obs_times[end])][1:3]) * 1e3);
-          unit = "m")
-    _fact("final position 3σ",
-          @sprintf("%.2f", 3 * sqrt(sum(diag(current_covariance(ekf))[1:3])) * 1e3); unit = "m")
+    _fact("updates", string(length(records)))
+    _fact("final position error", @sprintf("%.2f", error_m[end]); unit = "m")
+    _fact("final position 3σ", @sprintf("%.2f", sigma_m[end]); unit = "m")
     inside = count(error_m .<= sigma_m)
     _fact("updates with error inside 3σ", "$inside of $(length(error_m))")
     println()

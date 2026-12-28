@@ -287,7 +287,7 @@ a == b                         # false
 isapprox(a, b; atol = 1e-3)    # true
 ```
 
-Use broadcasting to create a sequence of times from a starting epoch and a range of day offsets:
+Use broadcasting to create a sequence of times from a starting epoch and a range of day offsets. `times` does the same between two times you already have, ending exactly at the last one, so the final step is shorter when the span is not a whole number of them.
 
 ```julia
 using AstroEpochs
@@ -298,6 +298,10 @@ t = Time("2024-01-01T00:00:00", TT(), ISOT())
 grid = t .+ (0:0.25:1)
 [g.isot for g in grid][2]      # "2024-01-01T06:00:00.000"
 t < grid[end]                  # true
+
+# Daily steps to a stop time
+stops = times(t, t + 2.5; every = 1)
+length(stops)                  # 4
 ```
 
 ## Conventions

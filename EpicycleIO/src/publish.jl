@@ -1,14 +1,18 @@
 # Copyright (C) 2026 Gen Astro LLC
 # SPDX-License-Identifier: LicenseRef-GenAstro-SourceAvailable-1.0
 
+
 # Everything reaching the browser goes through `_publish`. Three properties, all
 # of which exist because of live update rather than in spite of it:
 #
-#   atomic       — write a temporary file and rename it, so the dashboard can never fetch half a
-#                  figure. Polling a file mid-write is otherwise a real, intermittent failure.
-#   throttled    — a solver callback can publish thousands of times a second. Writes to one id
-#                  coalesce, last value wins, and the pending one is flushed at exit.
-#   non-blocking — publishing must not slow the run feeding it.
+#   atomic    — write a temporary file and rename it, so the dashboard can never fetch half a
+#               figure. Polling a file mid-write is otherwise a real, intermittent failure.
+#   throttled — a solver callback can publish thousands of times a second. Writes to one id
+#               coalesce, last value wins, and the pending one is flushed at exit.
+#   immediate — a write is made at once, on the caller's task. A task started to make it, or a
+#               timer, waits for the run feeding it to pause, which during a fit may be the whole
+#               fit. So a value held back by the throttle also goes out with the next publish
+#               after its interval, and `flush_publishes` sends what is left.
 #
 # This is also where transport changes. Swapping polled files for a websocket changes this file
 # and the dashboard's fetch loop, and nothing a user types.
@@ -18,7 +22,6 @@ const MIN_INTERVAL = Ref(0.10)          # seconds between writes to one id
 const _LAST    = Dict{String, Float64}()      # id => time of last write
 const _PENDING = Dict{String, String}()       # id => payload waiting to go out
 const _TIMERS  = Dict{String, Timer}()
-const _WRITING = Task[]                       # writes started and possibly not yet on disk
 const _LOCK    = ReentrantLock()
 
 """Write `payload` to `path` so a reader never sees it partly written."""
@@ -35,7 +38,7 @@ end
 """
     _publish(id, payload)
 
-Hand a payload over for delivery and return. Writes to the same id inside `MIN_INTERVAL`
+Write a payload for the page and return. Writes to the same id inside `MIN_INTERVAL`
 coalesce, so a solver publishing every iteration costs one write per interval rather than one
 per iteration.
 """
@@ -47,7 +50,7 @@ function _publish(id::AbstractString, payload::AbstractString)
         if now - last >= MIN_INTERVAL[]
             _LAST[id] = now
             delete!(_PENDING, id)
-            _start_write!(id, payload)
+            _write_now(id, payload)
         else
             _PENDING[id] = payload                     # last value wins
             if !haskey(_TIMERS, id)
@@ -58,20 +61,21 @@ function _publish(id::AbstractString, payload::AbstractString)
                         p = pop!(_PENDING, id, nothing)
                         p === nothing && return
                         _LAST[id] = time()
-                        _start_write!(id, p)
+                        _write_now(id, p)
                     end
                 end
             end
         end
+        # Held-back values whose interval has passed, which their timers would write only when
+        # the run pauses.
+        for (other, p) in collect(_PENDING)
+            other == id && continue
+            now - get(_LAST, other, 0.0) >= MIN_INTERVAL[] || continue
+            delete!(_PENDING, other)
+            _LAST[other] = now
+            _write_now(other, p)
+        end
     end
-    return nothing
-end
-
-# Start a write without waiting for it, and keep the task so `flush_publishes` can. Finished
-# tasks are dropped here, so a long run holds only the writes still in flight. Called under _LOCK.
-function _start_write!(id::AbstractString, payload::AbstractString)
-    filter!(!istaskdone, _WRITING)
-    push!(_WRITING, @async _write_now(id, payload))
     return nothing
 end
 
@@ -87,31 +91,23 @@ end
     flush_publishes()
 
 Write out anything still waiting, and return once every publish made so far is on disk. Called
-before the process exits so the last state of a live plot is never the one that got dropped.
+before the process exits so the last state of a live plot is never the one that got dropped, and
+by a run that has drawn a set of panels and goes back to computing.
 """
 function flush_publishes()
-    writing, pending = lock(_LOCK) do
+    lock(_LOCK) do
         for (_, t) in _TIMERS
             close(t)
         end
         empty!(_TIMERS)
-        w = copy(_WRITING)
-        empty!(_WRITING)
-        w, collect(pairs(_PENDING))
-    end
-    # Writes already started carry older values than anything still pending, so they land first
-    # and the pending values overwrite them. Without the wait, a started write could land after
-    # the flush and put an older value back.
-    foreach(wait, writing)
-    for (id, payload) in pending
-        _write_now(id, payload)
-    end
-    lock(_LOCK) do
+        for (id, payload) in _PENDING
+            _LAST[id] = time()
+            _write_now(id, payload)
+        end
         empty!(_PENDING)
     end
     return nothing
 end
-
 # ─── What gets published ──────────────────────────────────────────────────────────────────────
 
 # A scene is CZML, which Cesium wants under its own extension.

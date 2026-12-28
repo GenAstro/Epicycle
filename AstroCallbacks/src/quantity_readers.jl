@@ -12,10 +12,9 @@
 # reads a stated fact rather than guessing one.
 #
 # Where a quantity is an element of a state representation, the conversion
-# happens in the function body. Nothing declares it: `element` takes the
-# representation as an argument, so `semi_major_axis` names `KeplerianState`
-# the same way it would name any other. That is what `AbstractCalc` carried as
-# `calc_input_statetag(::SMA) = Keplerian()` and no longer needs to.
+# happens in the function body. `element` takes the representation as an
+# argument, so `semi_major_axis` names `KeplerianState` the same way it would
+# name any other.
 # =============================================================================
 
 """
@@ -38,6 +37,7 @@ The requested field from `StateT`. Units follow the selected state field.
 """
 function element(StateT, subject, cs::AbstractCoordinateSystem, field::Symbol,
                  params::NamedTuple)
+    _require_element(StateT, field)
     cart = CartesianState(Coordinate(subject, cs, params))
     return getfield(StateT(cart, get_gravparam(cs.origin)), field)
 end
@@ -70,6 +70,7 @@ leaves the subject unchanged.
 """
 function set_element!(StateT, subject, cs::AbstractCoordinateSystem, field::Symbol,
                       params::NamedTuple = NamedTuple(); to)
+    _require_element(StateT, field)
     mu   = get_gravparam(cs.origin)
     held = StateT(CartesianState(Coordinate(subject, cs, params)), mu)
     vals = [f === field ? to : getfield(held, f) for f in fieldnames(typeof(held))]
@@ -81,6 +82,11 @@ function set_element!(StateT, subject, cs::AbstractCoordinateSystem, field::Symb
         "changed."))
     return set_state!(subject, cart, cs, params)
 end
+
+# Checked before anything is converted: a misspelled name otherwise read as a raw FieldError, and a
+# write replaced nothing and returned as if it had succeeded.
+_require_element(StateT, field::Symbol) = field in fieldnames(StateT) ? nothing :
+    throw(ArgumentError("$(nameof(StateT)) has no element `$field`."))
 
 # The conditions under which Keplerian elements describe an orbit. Checked before converting,
 # because the conversion does not refuse them: some give NaN with a logged warning, and the rest
@@ -164,10 +170,42 @@ end
 # --- Keplerian setters -------------------------------------------------------
 #
 # Each holds the other five elements, in the coordinate system it is given. On an equatorial orbit
-# the RAAN is undefined, and on a circular one so is the argument of periapsis; setting either
-# there leaves the orbit where it was, because the state has no place to put it.
+# the RAAN is undefined and reads as 0, and on a circular one so does the argument of periapsis. A
+# write there still turns the orbit by the value written, and the angle reads back in the argument
+# of periapsis or the true anomaly, so repeating the write turns it again. GMAT behaves the same
+# way, and an optimizer may pass through such an orbit, so the write is allowed and documented.
 
-for (fn, field, what, unit) in
+const _KEPLERIAN_SETTER_NOTES = Dict(
+    :inclination => """
+    # Notes
+    Setting the inclination to 0 loses the RAAN, which is undefined there; setting it back to a
+    nonzero value does not restore it.
+
+    """,
+    :eccentricity => """
+    # Notes
+    Setting the eccentricity to 0 loses the argument of periapsis, which is undefined there; setting
+    it back to a nonzero value does not restore it.
+
+    """,
+    :raan => """
+    # Notes
+    On an equatorial orbit the RAAN is undefined and reads as 0, and the argument of periapsis is
+    measured from the x axis. Setting the RAAN there still turns the orbit by `to`, and the angle
+    reads back in `argument_of_periapsis`, so writing the same value twice turns the orbit twice.
+    GMAT behaves the same way.
+
+    """,
+    :argument_of_periapsis => """
+    # Notes
+    On a circular orbit the argument of periapsis is undefined and reads as 0, and the true anomaly
+    is measured from the ascending node, or from the x axis if the orbit is also equatorial. Setting
+    it there still turns the orbit by `to`, and the angle reads back in `true_anomaly`, so writing
+    the same value twice turns the orbit twice. GMAT behaves the same way.
+
+    """)
+
+for (fn, field, what, in_unit) in
         ((:semi_major_axis,       :sma,  "semi-major axis",          " km"),
          (:eccentricity,          :ecc,  "eccentricity",             ""),
          (:inclination,           :inc,  "inclination",              " rad"),
@@ -178,11 +216,11 @@ for (fn, field, what, unit) in
     doc = """
         $(fn!)(sat[, cs][, params]; to) -> sat
 
-    Set the $what of `sat` to `to`$unit, measured in `cs` or the spacecraft's own frame. The other
+    Set the $what of `sat` to `to`$in_unit, measured in `cs` or the spacecraft's own frame. The other
     Keplerian elements are held in that frame, and the state is stored in the spacecraft's own
     frame as before.
 
-    # Returns
+    $(get(_KEPLERIAN_SETTER_NOTES, fn, ""))# Returns
     `sat`, mutated. Throws `ArgumentError`, and leaves `sat` unchanged, when the elements that
     result do not describe an orbit.
 
@@ -277,8 +315,18 @@ true_anomaly(sat)
 
 # `raan` already exists in frame_aware_quantities.jl and is left alone.
 
+# Brouwer-Lyddane theory models Earth's oblateness about its equator, so its elements are measured
+# from that equator whatever frame the subject is in. The true equator of date is the one the
+# oblateness acts about; a fixed equator such as MJ2000Eq's is tilted from it by precession, which
+# moves the mean semi-major axis by about 10 m in 2024 and 20 m by 2050. Each frame theory has its
+# own true equator of date: TODEq in FK5, CIRS in IAU 2006. The two share the equator and differ only
+# in the zero direction along it, which the mean semi-major axis does not depend on. Using the active
+# theory's frame keeps the conversion within that theory.
+_brouwer_frame() = frame_theory() isa FK5 ? CoordinateSystem(earth, TODEq()) :
+                                             CoordinateSystem(earth, CIRS())
+
 """
-    mean_long_sma(subject[, cs][, params])
+    mean_long_sma(subject)
 
 Brouwer-Lyddane long-period mean semi-major axis, in km. Settable with
 [`mean_long_sma!`](@ref).
@@ -289,7 +337,10 @@ not chase the once-per-orbit oscillation. The conversion runs the mean-element
 theory and carries its own convergence tolerance, so a round trip agrees to
 about 1e-4 km rather than to machine precision.
 
-Measured in `cs`; without one, in the subject's own frame. See [`element`](@ref).
+The theory models Earth's oblateness about its equator, so the elements are always measured from
+Earth's true equator of date, whatever frame the subject is in. It takes no coordinate system.
+It applies to Earth orbits only: a subject in a coordinate system centered on another body throws
+an `ArgumentError`.
 
 # Returns
 The mean semi-major axis in km.
@@ -297,27 +348,41 @@ The mean semi-major axis in km.
 # Example
 ```julia
 mean_long_sma(sat)
-mean_long_sma(sat, EarthMJ2000Eq)
 ```
 """
-mean_long_sma(subject, cs::AbstractCoordinateSystem, params::NamedTuple) =
-    element(BrouwerMeanLongState, subject, cs, :sma, params)
-mean_long_sma(subject, cs::AbstractCoordinateSystem) =
-    element(BrouwerMeanLongState, subject, cs, :sma)
-mean_long_sma(subject) =
-    element(BrouwerMeanLongState, subject, frame_of(subject), :sma)
+function mean_long_sma(subject)
+    _require_earth_orbit(subject)
+    return element(BrouwerMeanLongState, subject, _brouwer_frame(), :sma)
+end
+
+mean_long_sma(subject, cs::AbstractCoordinateSystem, args...) = _mean_takes_no_frame()
+
+# The theory carries Earth's zonal harmonics, so a state about any other body is refused here rather
+# than converted to Earth-centered, where it reads as an escape orbit and the theory returns NaN.
+function _require_earth_orbit(subject)
+    origin = frame_of(subject).origin
+    hasproperty(origin, :naifid) && origin.naifid == 399 && return nothing
+    who = hasproperty(subject, :name) && !isempty(subject.name) ? subject.name : "the state"
+    centered = hasproperty(origin, :name) ? "a $(origin.name)-centered" : "a non-Earth"
+    throw(ArgumentError("mean_long_sma applies only to Earth orbits: its Brouwer-Lyddane theory " *
+        "uses Earth's zonal harmonics. $(who) is in $(centered) coordinate system."))
+end
+
+_mean_takes_no_frame() = throw(ArgumentError(
+    "mean_long_sma takes no coordinate system: Brouwer-Lyddane mean elements are always " *
+    "measured from Earth's true equator of date. Call `mean_long_sma(sat)`."))
 
 """
-    mean_long_sma!(sat[, cs][, params]; to) -> sat
+    mean_long_sma!(sat; to) -> sat
 
-Set the Brouwer-Lyddane long-period mean semi-major axis of `sat` to `to` km, measured in `cs`
-or the spacecraft's own frame. The other mean elements are held in that frame, the mean anomaly
-among them, and the state is stored in the spacecraft's own frame as before.
+Set the Brouwer-Lyddane long-period mean semi-major axis of `sat` to `to` km. The other mean
+elements are held, the mean anomaly among them, measured like the semi-major axis from Earth's true
+equator of date, and the state is stored in the spacecraft's own frame as before.
 
 # Notes
 The conversion back from mean elements iterates to a tolerance, so the value read back agrees
 with `to` to about 1e-4 km. The theory holds for `0 ≤ e < 0.99` and a mean periapsis radius above
-3000 km; outside that the setter throws.
+3000 km; outside that the setter throws. It applies to Earth orbits only, as the reader does.
 
 # Returns
 `sat`, mutated. Throws `ArgumentError`, and leaves `sat` unchanged, when the mean elements that
@@ -328,14 +393,16 @@ result are outside the theory's domain.
 mean_long_sma!(sat; to = 7000.0)
 ```
 """
-mean_long_sma!(sat::Spacecraft, cs::AbstractCoordinateSystem = frame_of(sat),
-               params::NamedTuple = NamedTuple(); to::Real) =
-    set_element!(BrouwerMeanLongState, sat, cs, :sma, params; to = to)
+function mean_long_sma!(sat::Spacecraft; to::Real)
+    _require_earth_orbit(sat)
+    return set_element!(BrouwerMeanLongState, sat, _brouwer_frame(), :sma; to = to)
+end
 
-EpicycleBase.set_quantity!(sat::Spacecraft, ::typeof(mean_long_sma),
-                           cs::AbstractCoordinateSystem = frame_of(sat),
-                           params::NamedTuple = NamedTuple(); to) =
-    mean_long_sma!(sat, cs, params; to = to)
+mean_long_sma!(sat::Spacecraft, cs::AbstractCoordinateSystem, args...; to = nothing) =
+    _mean_takes_no_frame()
+
+EpicycleBase.set_quantity!(sat::Spacecraft, ::typeof(mean_long_sma); to) =
+    mean_long_sma!(sat; to = to)
 
 """
     outgoing_rla(subject[, cs][, params])
@@ -434,7 +501,7 @@ function _set_cartesian!(sat::Spacecraft, cs::AbstractCoordinateSystem, params::
     return set_state!(sat, CartesianState(x), cs, params)
 end
 
-for (fn, idx, what, unit) in
+for (fn, idx, what, in_unit) in
         ((:position_x,      1:1, "X component of position", "km"),
          (:position_y,      2:2, "Y component of position", "km"),
          (:position_z,      3:3, "Z component of position", "km"),
@@ -447,7 +514,7 @@ for (fn, idx, what, unit) in
     doc = """
         $(fn!)(sat[, cs][, params]; to) -> sat
 
-    Set the $what of `sat` to `to`, in $unit, measured in `cs` or the spacecraft's own frame. The
+    Set the $what of `sat` to `to`, in $in_unit, measured in `cs` or the spacecraft's own frame. The
     other Cartesian components are held in that frame, and the state is stored in the
     spacecraft's own frame as before.
 
@@ -519,19 +586,23 @@ velocity_magnitude(subject) = norm(velocity_vector(subject))
 
 # --- magnitude setters --------------------------------------------------------
 #
-# A magnitude is the r or v of the spherical state, so setting it holds that vector's direction
-# and leaves the other vector alone. A zero vector has no direction to hold, so it is refused.
+# Setting a magnitude scales that one vector, holding its direction, and leaves the other vector
+# alone, even when it is zero. A zero vector has no direction to hold, so it is refused.
 
-for (fn, field, what, unit) in
-        ((:position_magnitude, :r, "distance from the coordinate system's origin", "km"),
-         (:velocity_magnitude, :v, "speed",                                        "km/s"))
+for (fn, part, what, in_unit) in
+        ((:position_magnitude, 1:3, "distance from the coordinate system's origin", "km"),
+         (:velocity_magnitude, 4:6, "speed",                                        "km/s"))
     fn! = Symbol(fn, "!")
     doc = """
         $(fn!)(sat[, cs][, params]; to) -> sat
 
-    Set the $what of `sat` to `to` $unit, measured in `cs` or the spacecraft's own frame. The
+    Set the $what of `sat` to `to` $in_unit, measured in `cs` or the spacecraft's own frame. The
     vector's direction is held, and so is the other vector; the state is stored in the
     spacecraft's own frame as before.
+
+    # Notes
+    Setting it to 0 loses the direction, so the next write throws. When a solver's range for it
+    includes 0, vary `$(fn === :position_magnitude ? "position_vector" : "velocity_vector")` instead.
 
     # Returns
     `sat`, mutated. Throws `ArgumentError`, and leaves `sat` unchanged, when `to` is negative or
@@ -545,9 +616,15 @@ for (fn, field, what, unit) in
     @eval begin
         function $fn!(sat::Spacecraft, cs::AbstractCoordinateSystem = frame_of(sat),
                       params::NamedTuple = NamedTuple(); to::Real)
-            $fn(sat, cs, params) > 0 || throw(ArgumentError(
+            to >= 0 || throw(ArgumentError(string($("the $what must be zero or more; got "), to,
+                                                  $(" $unit. The state was not changed."))))
+            x = collect(to_vector(CartesianState(Coordinate(sat, cs, params))))
+            m = norm(view(x, $part))
+            m > 0 || throw(ArgumentError(
                 $("the $what is zero, so there is no direction to hold; set the vector instead.")))
-            return set_element!(SphericalRADECState, sat, cs, $(QuoteNode(field)), params; to = to)
+            k = to / m      # may be a dual number from a solver, so build a new vector
+            scale = [i in $part ? k : one(k) for i in 1:6]
+            return set_state!(sat, CartesianState(x .* scale), cs, params)
         end
         @doc $doc $fn!
         EpicycleBase.set_quantity!(sat::Spacecraft, ::typeof($fn),
@@ -587,7 +664,7 @@ position_dot_velocity(subject) = dot(position_vector(subject), velocity_vector(s
 When the subject's state is valid. Takes no coordinate system.
 
 # Returns
-The subject's [`Time`](@ref) epoch.
+The subject's `Time` epoch.
 
 # Example
 ```julia
@@ -648,8 +725,8 @@ Write a three-component delta-V, in km/s, onto a maneuver, in the axes it was bu
 - `to`: three delta-V components, in km/s, in the maneuver's own axes.
 
 # Returns
-`maneuver`, mutated. Throws `ArgumentError` when `to` does not have three components, and leaves
-the maneuver unchanged.
+`maneuver`, mutated. Throws `ArgumentError` when `to` does not have three components or is not
+finite, and leaves the maneuver unchanged.
 
 # Example
 ```julia
@@ -660,14 +737,19 @@ delta_v!(toi; to = [0.1, 0.0, 0.0])
 function delta_v!(man::ImpulsiveManeuver; to::AbstractVector{<:Real})
     length(to) == 3 || throw(ArgumentError(
         "delta_v must have 3 components; got $(length(to))."))
-    setfield!(man, :element1, oftype(man.element1, to[1]))
-    setfield!(man, :element2, oftype(man.element2, to[2]))
-    setfield!(man, :element3, oftype(man.element3, to[3]))
+    all(isfinite, to) || throw(ArgumentError(
+        "a delta-V must be finite; got $(collect(to)) km/s. The maneuver is unchanged."))
+    # Converted before any is assigned, so a conversion error leaves the maneuver unchanged.
+    e1, e2, e3 = oftype(man.element1, to[1]), oftype(man.element2, to[2]), oftype(man.element3, to[3])
+    setfield!(man, :element1, e1)
+    setfield!(man, :element2, e2)
+    setfield!(man, :element3, e3)
     return man
 end
 
 EpicycleBase.set_quantity!(man::ImpulsiveManeuver, ::typeof(delta_v); to) =
     delta_v!(man; to = to)
+EpicycleBase.tag(::typeof(delta_v)) = DeltaV()
 
 """
     delta_v_magnitude(maneuver)
@@ -691,6 +773,10 @@ delta_v_magnitude(man) = norm(delta_v(man))
     delta_v_magnitude!(maneuver; to) -> maneuver
 
 Scale the maneuver's delta-V to `to` km/s, holding its direction.
+
+# Notes
+Setting it to 0 loses the direction, so the next write throws. When a solver's range for it
+includes 0, such as `Vary(delta_v_magnitude, toi; lower_bound = 0)`, vary `delta_v` instead.
 
 # Returns
 `maneuver`, mutated. Throws `ArgumentError`, and leaves the maneuver unchanged, when `to` is
@@ -738,6 +824,10 @@ state(sat)
 ```
 """
 state(sc::Spacecraft) = to_posvel(sc)
+
+# A coordinate, such as a recorded sample in a history walk: its Cartesian six-vector in its own
+# frame.
+state(c::Coordinate) = collect(to_vector(CartesianState(c)))
 
 """
     state!(spacecraft; to) -> spacecraft
@@ -808,15 +898,10 @@ EpicycleBase.set_quantity!(body::CelestialBody, ::typeof(gravitational_parameter
 # for the quantities that are functions of the Cartesian state and of nothing
 # else. Declared here beside the reader each one differentiates.
 #
-# These are the derivatives worth writing by hand. Each is a few lines, each is
-# checked against a finite difference in the tests, and each saves the solver a
-# forward-mode pass over a reader that would otherwise be differentiated on
-# every iteration.
-#
-# The Keplerian elements and the asymptote quantities are not here. Their
-# closed forms are long enough to be worth getting wrong, so they fall to
-# automatic differentiation until someone needs the speed. That is the correct
-# answer, only slower, which is what the fallback is for.
+# These are the derivatives short enough to write by hand, each checked against a
+# finite difference in the tests. No solver calls them (see
+# EpicycleBase.output_partial); the Keplerian elements and asymptote quantities
+# have none.
 #
 # Every method here is the subject's-own-frame form. Read in a named frame, a
 # quantity is a different function of the state and needs its own method.
@@ -909,11 +994,10 @@ for (f, u) in ((:semi_major_axis, "km"), (:inclination, "rad"), (:raan, "rad"),
     @eval EpicycleBase.unit(::typeof($f)) = $u
 end
 
-# Angles wrap. A stopping condition has to unwrap before it brackets a root;
-# nothing else needs to know.
-for f in (:inclination, :raan, :argument_of_periapsis, :true_anomaly, :outgoing_rla)
-    @eval EpicycleBase.is_cyclic(::typeof($f)) = true
-    @eval EpicycleBase.cycle(::typeof($f))     = 2π
+# These angles repeat every turn, which a stopping condition needs to know. Inclination does not: it
+# stays between 0 and π.
+for f in (:raan, :argument_of_periapsis, :true_anomaly, :outgoing_rla)
+    @eval EpicycleBase.cycle(::typeof($f)) = 2π
 end
 
 # --- finding quantities ------------------------------------------------------
@@ -961,7 +1045,7 @@ The quantities that read a subject of type `T`, in alphabetical order.
 
 # Notes
 A function is a quantity when it declares a label, and it reads a `T` when `T` is a subtype of its
-[`subject_type`](@ref). A quantity that declares no subject type appears only when `T` is omitted.
+`AstroCallbacks.subject_type`. A quantity that declares no subject type appears only when `T` is omitted.
 
 # Returns
 The quantity functions themselves, so a result can be passed to `StopAt` or `Constraint`.

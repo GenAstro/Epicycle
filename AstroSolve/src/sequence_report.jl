@@ -175,43 +175,13 @@ end
 """
     get_calc_description(calc)
 
-Extract calculation description from calc objects.
+The name a report gives a variable's or constraint's quantity: its declared label, or the
+function's own name when it declares none.
 """
 function get_calc_description(calc)
-    try
-        calc_type = string(typeof(calc))
-        calc_type = replace(calc_type, r"^.*\.([^.]+)$" => s"\1")  # Remove module prefix
-        calc_type = replace(calc_type, r"\{.*\}" => "")  # Remove type parameters
-        
-        # Try to extract variable type from calc.var field (more reliable)
-        calc_fields = fieldnames(typeof(calc))
-        
-        # A quantity-form spec holds a `Calc`, which names the quantity by its
-        # function rather than by a variable type. Report the domain name a
-        # reader recognises, and the function's own name when none is declared.
-        if :f in calc_fields
-            quantity = getfield(calc, :f)
-            declared = EpicycleBase.label(quantity)
-            return declared == "quantity" ? string(nameof(quantity)) : declared
-        end
-
-        if :var in calc_fields
-            var_obj = getfield(calc, :var)
-            var_name = string(typeof(var_obj))
-            var_name = replace(var_name, r"^.*\.([^.]+)$" => s"\1")
-            var_name = replace(var_name, r"\{.*\}" => "")
-            var_name = replace(var_name, r"\(\)" => "")  # Remove empty parentheses
-            return "$var_name() ($calc_type)"
-        else
-            return calc_type
-        end
-    catch e
-        # If anything fails, fall back to basic type name
-        calc_type = string(typeof(calc))
-        calc_type = replace(calc_type, r"^.*\.([^.]+)$" => s"\1")
-        calc_type = replace(calc_type, r"\{.*\}" => "")
-        return calc_type
-    end
+    calc isa Calc || return string(nameof(typeof(calc)))
+    declared = EpicycleBase.label(calc.f)
+    return declared == "quantity" ? string(nameof(calc.f)) : declared
 end
 
 """
@@ -394,9 +364,9 @@ function report_solution(seq::Sequence, result)
         end
         
         # Add Total ΔV for maneuver variables
-        if occursin("ManeuverCalc", calc_desc) && occursin("DeltaVVector", calc_desc)
-            delta_v_magnitude = norm(component_values)
-            println("  Total ΔV: $(round(delta_v_magnitude, digits=6))")
+        if var.calc isa Calc && var.calc.f === delta_v
+            total = norm(component_values)
+            println("  Total ΔV: $(round(total, digits=6))")
         end
         
         println()

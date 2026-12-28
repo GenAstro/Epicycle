@@ -46,7 +46,7 @@ epoch   = Time("2020-03-01T00:00:00.000", TT(), ISOT())
 y_truth = [6878.137, 0.0, 0.0, 0.0, 4.71754, 5.99820]
 truth = Spacecraft(state = CartesianState(copy(y_truth)),
                    time = epoch,
-                   name = "Sat (truth)")
+                   name = "Sat")
 
 #' ## Simulate the Tracking Data
 #'
@@ -63,25 +63,26 @@ doppler_data(sc) = [TwoWayDoppler(SignalPath(gs, sc, gs);
 
 tracking(sc) = AbstractMeasurement[range_data(sc); doppler_data(sc)]
 
-# Simulate measurements every 30 seconds for six hours
-records = simulate(tracking(truth), truth, propagator(), 30.0:30.0:21600.0; seed = 42)
+# Simulate a measurement every 30 seconds for six hours
+stop = Time("2020-03-01T06:00:00.000", TT(), ISOT())
+observations = simulate(tracking(truth), propagator(); span = (epoch, stop), dt = 30.0, seed = 42)
 
 #' ## Run the Extended Kalman Filter
 #'
 #' Begin from a perturbed Cartesian state and specify the a priori covariance and
-#' process noise. `Sequential` processes the observations forward in time, then
+#' process noise. `EKF` processes the observations forward in time, then
 #' the RTS smoother updates the estimates backward through the arc.
 
 # Perturb the truth state to form the a priori estimate
 guess = y_truth .+ [1.0, -1.0, 0.5, 1e-3, -1e-3, 5e-4]
 sat   = Spacecraft(state = CartesianState(copy(guess)),
                    time = epoch,
-                   name = "Sat (estimate)")
+                   name = "Sat")
 
 # Vary the spacecraft state and assign its covariance and process noise
 y0 = Vary(state, sat;
           guess = guess,
-          covariance = [1e2, 1e2, 1e2, 1e-2, 1e-2, 1e-2],
+          sigma = [10.0, 10.0, 10.0, 0.1, 0.1, 0.1],
           process_noise = DiagonalSNC([0.0, 0.0, 0.0, 1e-12, 1e-12, 1e-12]))
 
 # Assemble the orbit-determination problem
@@ -91,25 +92,23 @@ problem = ODProblem(spacecraft = sat,
                     solve_for = [y0])
 
 # Run the EKF and RTS smoother
-fit = solve!(problem, records; method = Sequential(iterations = 1, smoother = RTS()))
+fit = solve!(problem, observations; method = EKF(iterations = 1, smoother = RTS()))
 
 #' ## Report the Residuals
 #'
 #' Separate the postfit range and Doppler residuals, then compare their settled
 #' RMS values with the noise used to generate the measurements.
 
-# Collect postfit residuals by measurement type
-range_post = [r.postfit[1] for (r, obs) in zip(fit.ekf.records, records)
-              if obs.measurement_type === :RANGE]
-
-doppler_post = [r.postfit[1] for (r, obs) in zip(fit.ekf.records, records)
-                if obs.measurement_type === :DOPPLER]
+# Collect postfit residuals by measurement type; `fit.residuals` is in the observations' order
+is_range = [r isa TwoWayRangeObservation for r in observations]
+range_post   = fit.residuals[is_range]
+doppler_post = fit.residuals[.!is_range]
 
 # Compute RMS after the filter has settled
 settled(v) = (tail = v[(2 * length(v) ÷ 3 + 1):end]; sqrt(sum(abs2, tail) / length(tail)))
 
 # Compare postfit RMS with the simulated measurement noise
-println("records             : ", length(records))
+println("observations        : ", length(observations))
 println("postfit RMS, range  : ", round(settled(range_post) * 1e3, digits = 2),
         " m    (noise 15 m)")
 println("postfit RMS, Doppler: ", round(settled(doppler_post) * 1e6, digits = 2),
@@ -117,13 +116,13 @@ println("postfit RMS, Doppler: ", round(settled(doppler_post) * 1e6, digits = 2)
 
 #' ## Plot the Residuals
 #'
-#' Each `EKFRecord` carries the epoch, the postfit residual and the updated covariance, so the
-#' residuals and the formal sigma they should sit inside come from the same record.
+#' `fit.steps` holds, for each observation, the filter's estimate and covariance after its update, so
+#' the residuals and the formal sigma they should sit inside come from the same fit.
 
-# Pair each record with its epoch, station and measurement type
-recs  = fit.ekf.records
-rows  = [(r.t / 3600, r.postfit[1], o.participant_1, o.measurement_type)
-         for (r, o) in zip(recs, records)]
+# Pair each residual with its epoch, station and measurement type
+hours = [r.epoch - epoch for r in observations] .* 24      # a time difference is in days
+rows  = [(hours[k], fit.residuals[k], observations[k].participants[1], typeof(observations[k]))
+         for k in eachindex(observations)]
 
 # Add one trace per station, in a function so the loop variables stay out of Main
 function plot_station!(panel, kind, station, colour, scale)
@@ -136,7 +135,7 @@ const STATION_COLOURS = (("DSS-14", "rgb(30,90,200)"), ("DSS-43", "rgb(230,90,30
 
 # Plot the range residuals in metres, one trace per station
 for (station, colour) in STATION_COLOURS
-    plot_station!("EKF Range Residuals", :RANGE, station, colour, 1e3)
+    plot_station!("EKF Range Residuals", TwoWayRangeObservation, station, colour, 1e3)
 end
 panel!("EKF Range Residuals";
        xaxis_title = "hours from epoch", yaxis_title = "range residual (m)",
@@ -144,7 +143,7 @@ panel!("EKF Range Residuals";
 
 # Plot the Doppler residuals in millimetres per second, one trace per station
 for (station, colour) in STATION_COLOURS
-    plot_station!("EKF Doppler Residuals", :DOPPLER, station, colour, 1e6)
+    plot_station!("EKF Doppler Residuals", TwoWayDopplerObservation, station, colour, 1e6)
 end
 panel!("EKF Doppler Residuals";
        xaxis_title = "hours from epoch", yaxis_title = "Doppler residual (mm/s)",
@@ -152,9 +151,8 @@ panel!("EKF Doppler Residuals";
        legend_orientation = "h")
 
 # Plot the formal position sigma as the filter converges
-t_all = [r.t for r in recs] ./ 3600
-sig_r = [sqrt(r.P_post[1, 1] + r.P_post[2, 2] + r.P_post[3, 3]) * 1e3 for r in recs]
-xyplot("EKF Position Sigma", t_all, sig_r)
+sig_r = [sqrt(sum(diag(s.covariance)[1:3])) * 1e3 for s in fit.steps]
+xyplot("EKF Position Sigma", hours, sig_r)
 panel!("EKF Position Sigma";
        xaxis_title = "hours from epoch", yaxis_title = "position sigma (m)",
        yaxis_type = "log")

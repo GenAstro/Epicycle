@@ -4,19 +4,12 @@
 # =============================================================================
 # Frame-aware quantity readers.
 #
-# Most orbital quantities are frame-dependent, and the older calc tags do not say
-# which frame they are read in: they take whatever the spacecraft happens to
-# carry. That is fine when everything is in one frame and silently wrong when
-# it is not.
+# Most orbital quantities are frame-dependent, so each reader takes the
+# coordinate system it reads in, and uses the subject's own when none is given.
 #
 # These take any *subject*: a `Spacecraft`, an `AstroFrames.Coordinate`, or a
 # user's own type implementing `state_of`/`frame_of`/`epoch_of`. An astronomer
 # with a state vector and a script driving a vehicle write the same call.
-#
-# These are the lowercase readers, and the one home for the math. The older
-# PascalCase tags such as `RAAN` do not call them: turning a zero-field tag into
-# a struct that binds a subject and a frame would break every
-# `OrbitCalc(sc, RAAN())` in the tree. The readers stand alone.
 # =============================================================================
 
 using AstroFrames: AbstractCoordinateSystem, Coordinate, frame_of

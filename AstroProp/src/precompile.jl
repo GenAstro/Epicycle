@@ -29,7 +29,7 @@ if ccall(:jl_generating_output, Cint, ()) == 1
                                                     reltol = 1e-10, abstol = 1e-10))
             propagate!(prop, sc, StopAt(sc, PropDurationSeconds(), 120.0))
             propagate!(prop, sc, StopAt(sc, PropDurationDays(), 0.001))
-            propagate!(prop, sc, StopAt(sc, AstroCallbacks.PosDotVel(), 0.0; direction = 1))
+            propagate!(prop, sc, StopAt(AstroCallbacks.position_dot_velocity, sc; equals = 0.0, direction = 1))
         end
     end
 end

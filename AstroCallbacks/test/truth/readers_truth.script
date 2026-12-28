@@ -1,0 +1,53 @@
+% Copyright (C) 2026 Gen Astro LLC
+% SPDX-License-Identifier: LicenseRef-GenAstro-SourceAvailable-1.0
+%
+% GMAT R2026A truth for test_correctness_gmat_truth.jl: every reader in four Earth coordinate
+% systems. Run with GmatConsole.exe --run readers_truth.script; GMAT writes readers_truth.txt to
+% its output folder. Earth.Mu is set to the value AstroUniverse carries, so the elements compare
+% without a gravitational-parameter difference.
+Earth.Mu = 398600.4418;
+Create Spacecraft Ell Hyp;
+Ell.DateFormat = UTCGregorian;
+Ell.Epoch = '15 Jun 2020 12:00:00.000';
+Ell.CoordinateSystem = EarthMJ2000Eq;
+Ell.DisplayStateType = Cartesian;
+Ell.X = -4170.0;
+Ell.Y = -5614.6;
+Ell.Z = 1399.2;
+Ell.VX = 4.2668;
+Ell.VY = -5.2225;
+Ell.VZ = -4.0582;
+Hyp.DateFormat = UTCGregorian;
+Hyp.Epoch = '15 Jun 2020 12:00:00.000';
+Hyp.CoordinateSystem = EarthMJ2000Eq;
+Hyp.DisplayStateType = Cartesian;
+Hyp.X = 7000;
+Hyp.Y = 300;
+Hyp.Z = 1200;
+Hyp.VX = -0.4;
+Hyp.VY = 11.4;
+Hyp.VZ = 2.9;
+Create CoordinateSystem EarthTOD;
+EarthTOD.Origin = Earth;
+EarthTOD.Axes = TODEq;
+Create ReportFile R;
+R.Filename = 'readers_truth.txt';
+R.Precision = 16;
+R.WriteHeaders = true;
+R.LeftJustify = On;
+R.ZeroFill = Off;
+R.ColumnWidth = 26;
+BeginMissionSequence;
+Report R Ell.EarthMJ2000Eq.X Ell.EarthMJ2000Eq.Y Ell.EarthMJ2000Eq.Z Ell.EarthMJ2000Eq.VX Ell.EarthMJ2000Eq.VY Ell.EarthMJ2000Eq.VZ;
+Report R Ell.EarthMJ2000Eq.VMAG Ell.EarthMJ2000Eq.INC Ell.EarthMJ2000Eq.RAAN Ell.EarthMJ2000Eq.AOP Ell.EarthMJ2000Eq.BrouwerLongSMA;
+Report R Hyp.EarthMJ2000Eq.OutgoingRHA;
+Report R Ell.EarthMJ2000Ec.X Ell.EarthMJ2000Ec.Y Ell.EarthMJ2000Ec.Z Ell.EarthMJ2000Ec.VX Ell.EarthMJ2000Ec.VY Ell.EarthMJ2000Ec.VZ;
+Report R Ell.EarthMJ2000Ec.VMAG Ell.EarthMJ2000Ec.INC Ell.EarthMJ2000Ec.RAAN Ell.EarthMJ2000Ec.AOP Ell.EarthMJ2000Ec.BrouwerLongSMA;
+Report R Hyp.EarthMJ2000Ec.OutgoingRHA;
+Report R Ell.EarthFixed.X Ell.EarthFixed.Y Ell.EarthFixed.Z Ell.EarthFixed.VX Ell.EarthFixed.VY Ell.EarthFixed.VZ;
+Report R Ell.EarthFixed.VMAG Ell.EarthFixed.INC Ell.EarthFixed.RAAN Ell.EarthFixed.AOP;
+Report R Hyp.EarthFixed.OutgoingRHA;
+Report R Ell.EarthTOD.X Ell.EarthTOD.Y Ell.EarthTOD.Z Ell.EarthTOD.VX Ell.EarthTOD.VY Ell.EarthTOD.VZ;
+Report R Ell.EarthTOD.VMAG Ell.EarthTOD.INC Ell.EarthTOD.RAAN Ell.EarthTOD.AOP Ell.EarthTOD.BrouwerLongSMA;
+Report R Hyp.EarthTOD.OutgoingRHA;
+Report R Ell.Earth.RMAG Ell.Earth.SMA Ell.Earth.ECC Ell.Earth.TA;

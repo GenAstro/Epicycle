@@ -1,56 +1,17 @@
 # Time
 
-The `time` field stores the spacecraft's epoch using the `Time` type from AstroEpochs.
-
-## Basic Usage
+The `time` field is the epoch of the spacecraft's state, a `Time` from AstroEpochs. The
+default epoch is 2015-09-21T12:23:12 UTC.
 
 ```julia
 using AstroModels, AstroEpochs
 
-# Create spacecraft with specific epoch
-sc = Spacecraft(
-    time = Time("2015-09-21T12:23:12", TAI(), ISOT())
-)
-
-# Access current epoch
-current_time = sc.time
+sc = Spacecraft(time = Time("2015-09-21T12:23:12", UTC(), ISOT()))
+sc.time
 ```
 
-## Time Scales
+The epoch may be given in any time scale AstroEpochs supports. TAI, UTC, TT and TDB are the
+common ones; a `Time` converts between them, so use whichever scale your epoch is given in.
 
-Time can be specified in different time scales (TAI, UTC, TT, TDB):
-
-<!-- doc-continue -->
-```julia
-# TAI (International Atomic Time)
-sc = Spacecraft(
-    time = Time("2015-09-21T12:23:12", TAI(), ISOT())
-)
-
-# UTC (Coordinated Universal Time)  
-sc = Spacecraft(
-    time = Time("2015-09-21T12:23:12", UTC(), ISOT())
-)
-
-# TT (Terrestrial Time) - for Earth-centered dynamics
-sc = Spacecraft(
-    time = Time("2015-09-21T12:23:12", TT(), ISOT())
-)
-```
-
-## Type Promotion
-
-When using automatic differentiation, the time's Julian day components promote to Dual numbers:
-
-```julia
-using AstroModels, AstroEpochs, ForwardDiff
-
-sc = Spacecraft(
-    time = Time("2015-09-21T12:23:12", TAI(), ISOT()),
-    mass = ForwardDiff.Dual(1000.0, 1.0)
-)
-
-# Time components promoted to Dual
-sc.time.jd1  # Dual number
-sc.time.jd2  # Dual number
-```
+The epoch's Julian day parts take the spacecraft's numeric type; see
+[Numeric Type](spacecraft.md#Numeric-Type).

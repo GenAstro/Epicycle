@@ -54,6 +54,9 @@ pos(c) = to_vector(CartesianState(c))[1:3]
         eph = read_ephemeris(p)
         @test eph isa SpacecraftHistory && length(epochs(eph)) == 61
         @test maximum(position_difference(eph, h)) < 1e-6                  # km; SPK epochs carry 0.1 µs
+        # SPICE applies the later of overlapping SPK segments; other formats leave the choice open.
+        @test eph.overlap === (ext == ".bsp" ? :newest : :error)
+        @test read_ephemeris([p, p]).overlap === (ext == ".bsp" ? :newest : :error)
         # The format can also be named when the extension does not say.
         q = tempname() * ".dat"
         fmt = ext == ".oem" ? OEM() : ext == ".e" ? STKEphemeris() : SPK()
@@ -102,12 +105,14 @@ end
     m.segments[2].states[1] = CartesianState(circ(600.0) .+ [0, 0, 0, 0, 0, 0.01])
     @test to_vector(CartesianState(state_at(m, at(600.0))))[6] ≈ 0.01
     @test length(coverage(m)) == 1
-    # Overlap: an error unless the caller chooses.
+    # Overlap: an error unless the history's owner chooses.
     o = history(0.0:60.0:900.0, 600.0:60.0:1500.0)
     o.segments[2].states .= [CartesianState(circ(s) .+ [1.0, 0, 0, 0, 0, 0]) for s in 600.0:60.0:1500.0]
-    @test occursin("overlap = :earlier or :later", try state_at(o, at(700.0)); "" catch e sprint(showerror, e) end)
-    @test pos(state_at(o, at(700.0); overlap = :earlier))[1] ≈ circ(700.0)[1] atol = 1e-8
-    @test pos(state_at(o, at(700.0); overlap = :later))[1] ≈ circ(700.0)[1] + 1 atol = 1e-8
+    @test occursin("history.overlap = :newest, :oldest", try state_at(o, at(700.0)); "" catch e sprint(showerror, e) end)
+    o.overlap = :oldest
+    @test pos(state_at(o, at(700.0)))[1] ≈ circ(700.0)[1] atol = 1e-8
+    o.overlap = :newest
+    @test pos(state_at(o, at(700.0)))[1] ≈ circ(700.0)[1] + 1 atol = 1e-8
 end
 
 @testset "ephemeris API: frames, steps and refusals" begin

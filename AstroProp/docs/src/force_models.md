@@ -2,18 +2,20 @@
 
 AstroProp combines force accelerations in a `ForceModel` for orbit propagation. Forces include
 gravity, atmospheric drag and solar radiation pressure (SRP). Enterprise forces and models require
-the commercially licensed `EpicycleEnterprise` package and are identified below.
+the `EpicycleEnterprise` package and are identified below.
 
-A force's underlying model sets its fidelity. Moving from the open J2–J5 field to EGM96, or from
-the exponential atmosphere to NRLMSISE-00, changes the `model` argument of the same force type.
+Choose the underlying model to set the fidelity of each force. To use EGM96 instead of the open
+J2–J5 field, or NRLMSISE-00 instead of the exponential atmosphere, change the force's `model`
+argument. The surrounding `ForceModel` and propagator setup stay the same.
 
 ## Composing a force model
 
 `ForceModel` combines forces about a common central body. All forces must name the same body.
-Exactly one force supplies central gravity: `PointMassGravity` includes it by default; when
+At most one force supplies central gravity: `PointMassGravity` includes it by default; when
 `HarmonicGravity` supplies it instead, use `include_center = false` on the point-mass force to
 add only third-body gravity. `ForceModel` raises an error if central bodies differ or central
-gravity is counted twice.
+gravity is counted twice. It does not check that central gravity is present, and without it a
+spacecraft does not orbit.
 
 Drag and SRP read geometry, coefficients and mass from the spacecraft. These properties are
 configured under [Spacecraft geometry](@ref force-models-spacecraft-geometry).
@@ -33,9 +35,8 @@ ForceModel(HarmonicGravity(earth; degree = 5, order = 0, model = Zonal()),
 !!! note "Enterprise Feature"
     This example requires `EpicycleEnterprise` for EGM96, solid tides, NRLMSISE-00 and relativity.
 
-An Earth configuration with harmonic gravity, solid tides, third-body gravity, drag, SRP and
-relativity uses Enterprise models. This example selects degree and order 70 and uses the default
-tide, SRP and relativity settings:
+This Earth configuration combines harmonic gravity, solid tides, third-body gravity, drag, SRP
+and relativity. It selects degree and order 70 and uses the default tide, SRP and relativity settings:
 
 ```@raw html
 <!-- doc-fragment -->
@@ -52,14 +53,13 @@ forces = ForceModel(
 )
 ```
 
-The following sections describe orientation, model choices and limits.
-[Additional body configurations](@ref) gives examples for other central bodies.
+The sections below explain each force and its limits. For examples about other central bodies,
+see [Additional body configurations](@ref).
 
 ## Body orientation
 
-The body's orientation model supplies the fixed axes used by gravity, atmospheric drag, tides
-and relativity. Forces read the orientation when they are built, so configure it before
-constructing the force model:
+Gravity, atmospheric drag, tides and relativity use the body's orientation model. Set the
+orientation before constructing the forces: an existing force keeps the orientation it was built with.
 
 ```@raw html
 <!-- doc-fragment -->
@@ -92,7 +92,7 @@ The full signature is in the reference: [`PointMassGravity`](@ref).
 provides `Zonal()`, the Earth's J2–J5 zonal field. Enterprise provides fields including:
 
 !!! note "Enterprise Feature"
-    The full gravity fields listed below, including ICGEM file support, require the commercially licensed `EpicycleEnterprise` package. `Zonal()` is available in the open package.
+    The full gravity fields listed below, including ICGEM file support, require the `EpicycleEnterprise` package. `Zonal()` is available in the open package.
 
 | Model | Body | Degree and order | Axes | Tide system |
 |:---|:---|:---|:---|:---|
@@ -102,8 +102,8 @@ provides `Zonal()`, the Earth's J2–J5 zonal field. Enterprise provides fields 
 | `JGM85F01()` | Mars | 85 | IAU 1991 Mars axes, `IAU1991()` | tide-free |
 | `IcgemGravity(file)` | any | the file's | the body's orientation model, or as given | from the file's header, or as given |
 
-A field brings its own gravitational parameter and reference radius, its axes and its tide system,
-so `HarmonicGravity` needs only the body, the degree and order, and the field:
+Each field supplies its gravitational parameter, reference radius, coefficient axes and tide
+system. Select the body, degree, order and field when constructing `HarmonicGravity`:
 
 ```@raw html
 <!-- doc-fragment -->
@@ -114,6 +114,10 @@ HarmonicGravity(earth; degree = 70, order = 70, model = EGM96())
 HarmonicGravity(mars;  degree = 50, order = 50, model = JGM85F01())
 HarmonicGravity(moon;  degree = 60, order = 60, model = GL0660B())
 ```
+
+The field uses the gravitational parameter that comes with its coefficients, not `body.mu`. Changing
+`body.mu` does not change the field, and the field's sensitivity to `ModelVariable(body, Mu())` is
+zero.
 
 An ICGEM file states its gravitational parameter, radius and tide system in its header. Where the
 file's coefficients are defined in axes other than the body's default, or its header lacks the tide
@@ -128,8 +132,8 @@ ggm2b = IcgemGravity("https://icgem.gfz-potsdam.de/getmodel/gfc/.../ggm2bc80.gfc
 HarmonicGravity(mars; degree = 80, order = 80, model = ggm2b)
 ```
 
-`IcgemGravity` refuses a file whose gravitational parameter differs from the central body's by
-more than 10 %, which is what a file for the wrong body looks like. Coefficients that vary with
+`IcgemGravity` rejects a file whose gravitational parameter differs from the central body's by
+more than 10 %. This check helps catch a field selected for the wrong body. Coefficients that vary with
 time are evaluated at the propagation epoch. Degree and order have no default, and are checked
 against what the field supports.
 
@@ -140,10 +144,9 @@ defines to declare its axes.
 ### Solid tides
 
 !!! note "Enterprise Feature"
-    Solid-tide corrections require the commercially licensed `EpicycleEnterprise` package.
+    Solid-tide corrections require the `EpicycleEnterprise` package.
 
-`SolidTides` adds solid-tide corrections to a `HarmonicGravity` field through its `tides` keyword.
-It requires Enterprise:
+Add solid-tide corrections to a `HarmonicGravity` field with the `tides` keyword:
 
 ```@raw html
 <!-- doc-fragment -->
@@ -169,8 +172,7 @@ such as EGM96 or EGM2008, the correction includes the permanent tide. For a zero
 it removes that contribution from the correction because the field already contains it.
 Mean-tide fields are rejected.
 
-The default Love numbers are the Earth's and apply only to the Earth. Tides on another body need
-its own:
+The default Love numbers apply only to the Earth. For another body, supply its Love numbers:
 
 ```@raw html
 <!-- doc-fragment -->
@@ -190,7 +192,7 @@ with the body, so density, altitude and wind use the body's orientation.
 Enterprise provides Earth atmosphere models including:
 
 !!! note "Enterprise Feature"
-    The atmosphere models listed below require the commercially licensed `EpicycleEnterprise` package. `Exponential` is available in the open package.
+    The atmosphere models listed below require the `EpicycleEnterprise` package. `Exponential` is available in the open package.
 
 | Model | Atmosphere | Altitude | Space weather | Checked against |
 |:---|:---|:---|:---|:---|
@@ -201,14 +203,16 @@ Enterprise provides Earth atmosphere models including:
 | `HarrisPriester(; n = 4)` | Harris-Priester, mean solar activity | 100 to 1000 km | none | Orekit |
 | `HarrisPriesterModified(; n = 4)` | Harris-Priester, smooth, scaled by F10.7 (Hatten and Russell 2017) | 100 to 1000 km | F10.7 81-day average | — |
 
-The Harris-Priester models take the cosine exponent of the diurnal bulge as `n`, from 2 to 6.
-Below a model's lower limit the propagation stops with an error naming the limit. Above its upper
-limit the density is zero; Orekit, by contrast, evaluates NRLMSISE-00 and JB2008 above theirs.
+The Harris-Priester models take the cosine exponent of the diurnal bulge as `n`, from 2 to 6 for
+`HarrisPriester` and from 2 to 7 for `HarrisPriesterModified`.
+For the Enterprise models in this table, propagation below the lower altitude limit stops with
+an error naming the limit. Above the upper limit the density is zero; Orekit, by contrast,
+evaluates NRLMSISE-00 and JB2008 above theirs.
 `HarrisPriesterModified` is smooth in its first derivatives, which suits an optimizer or a state
 transition matrix.
 
-Space weather is read from the published index tables, downloaded and cached on first use. An epoch
-outside them is an error naming the span available.
+Models that need space weather read published index tables, downloaded and cached on first use.
+An epoch outside those tables is an error naming the span available.
 
 ```@raw html
 <!-- doc-fragment -->
@@ -233,7 +237,7 @@ and occulting body are treated as spheres with their equatorial radii; the Sun's
 Supported shadow models include `DualCone`, the default, and `SmoothedConical`. `DualCone` computes
 umbra and penumbra from the overlap of the apparent disks under these spherical assumptions.
 `SmoothedConical` replaces the penumbra transition with a smooth curve. At its default sharpness,
-its lighting factor differs from `DualCone` by at most 0.04 at LEO and GEO. Use it when SRP feeds
+its lighting factor differs from `DualCone` by at most 0.042 at LEO and GEO. Use it when SRP feeds
 a gradient, since its acceleration has continuous derivatives through eclipse entry and exit.
 
 `DualCone` has a kink at each penumbra boundary. A step across a boundary can introduce an error
@@ -247,11 +251,10 @@ and [`SmoothedConical`](@ref).
 ## Relativity
 
 !!! note "Enterprise Feature"
-    Relativistic corrections require the commercially licensed `EpicycleEnterprise` package.
+    Relativistic corrections require the `EpicycleEnterprise` package.
 
-`Relativity` provides the post-Newtonian correction of IERS Conventions (2010) eq. 10.12 and
-requires Enterprise. For a body other than Earth, supply its angular momentum in km²/s or disable
-the Lense-Thirring term:
+`Relativity` computes the post-Newtonian correction of IERS Conventions (2010) eq. 10.12. For a
+body other than Earth, supply its angular momentum in km²/s or disable the Lense-Thirring term:
 
 ```@raw html
 <!-- doc-fragment -->
@@ -282,9 +285,8 @@ C/MR² = 0.3644, and 3.16 km²/s for the Moon with C/MR² = 0.3929. The same for
 
 ## [Spacecraft geometry](@id force-models-spacecraft-geometry)
 
-The spacecraft's `drag` and `srp` fields supply the geometry and coefficients used by drag and
-SRP. Both forces use the spacecraft's total mass. Changing a geometry model changes the
-corresponding spacecraft field:
+Set the spacecraft's `drag` and `srp` fields to supply the geometry and coefficients used by
+these forces. Both forces use the spacecraft's total mass:
 
 ```@raw html
 <!-- doc-fragment -->
@@ -418,9 +420,9 @@ orientation from the IAU frame in a planetary constants kernel.
 ```julia
 using AstroProp, AstroModels, AstroUniverse
 
-download_spice_kernel("mar097.bsp",
-    "https://naif.jpl.nasa.gov/pub/naif/generic_kernels/spk/satellites/mar097.bsp")
-load_spice_kernel("mar097.bsp")
+download_spice_kernel("mar099s.bsp",
+    "https://naif.jpl.nasa.gov/pub/naif/generic_kernels/spk/satellites/mar099s.bsp")
+load_spice_kernel("mar099s.bsp")
 load_spice_kernel("pck00011.tpc")
 
 phobos = CelestialBody("Phobos", 7.11e-4, 11.08, 0.0, 401)     # μ km³/s², radius km, flattening, NAIF ID
@@ -468,8 +470,6 @@ forces = ForceModel(
     SolarRadiationPressure(bennu),
 )
 ```
-
-The next section describes the interface for adding a custom acceleration to these force models.
 
 ## Writing your own force
 

@@ -5,7 +5,7 @@ CurrentModule = AstroSolve
 # Estimation
 
 AstroSolve estimates spacecraft states and other properties from measurement data. `Batch` fits a
-complete observation arc with batch least squares. `Sequential` processes observations with an
+complete observation arc with batch least squares. `EKF` processes observations with an
 extended Kalman filter and can apply a Rauch-Tung-Striebel smoother after the forward pass. Both
 methods solve an `ODProblem` built from the same propagator, measurement models, and solve-for
 variables.
@@ -79,13 +79,7 @@ doppler_models(sc) = [
 
 tracking(sc) = AbstractMeasurement[range_models(sc); doppler_models(sc)]
 
-records = simulate(
-    tracking(truth),
-    truth,
-    propagator(),
-    30.0:30.0:21600.0;
-    seed = 42,
-)
+records = simulate(tracking(truth), propagator(); span = (epoch, Time("2020-03-01T06:00:00.000", TT(), ISOT())), dt = 30.0, seed = 42)
 ```
 
 Each observation record retains its epoch, measurement type, and participants. The estimator uses
@@ -94,39 +88,40 @@ them.
 
 ### CCSDS Tracking Data
 
-`TrackingDataFile` identifies a tracking file and its format. AstroSolve reads CCSDS TDM KVN files
-into the same observation records produced by `simulate`.
+`TDMFile` identifies a tracking file and its format. AstroSolve reads and writes CCSDS
+Tracking Data Messages (CCSDS 503.0-B-2) in KVN form, holding two-way and three-way `RANGE`,
+`DOPPLER_INTEGRATED` and `DOPPLER_INSTANTANEOUS`, as the same observations `simulate` produces. The
+reader reads everything it can and gives one warning per file naming what it did not use and why;
+it raises an error, naming the line and section, only where the meaning cannot be determined. The
+`read_records` docstring lists what happens to each keyword.
 
 ```julia
-file = TrackingDataFile(tempname() * ".tdm", CCSDS_KVN())
+file = TDMFile(tempname() * ".tdm", CCSDS_KVN())
 
 write_records(file, records,
               TDMHeader("2020-03-01T12:00:00", "GEN ASTRO"),
-              [TDMSegmentMeta(time_system = "TT", participant_1 = "DSS-14",
-                              participant_2 = "Sat"),
-               TDMSegmentMeta(time_system = "TT", participant_1 = "DSS-43",
-                              participant_2 = "Sat")])
+              [TDMSegmentMeta(time_system = "TT", participants = ["DSS-14", "Sat"]),
+               TDMSegmentMeta(time_system = "TT", participants = ["DSS-43", "Sat"])])
 
-tdm_records, header, segments = read_records(file)
+tdm_records = read_records(file)
 ```
 
 A TDM may contain segments from several stations. Segment metadata preserves the participant names
-used to match records to measurement models. `solve!` also accepts the `TrackingDataFile` directly
+used to match records to measurement models. `solve!` also accepts the `TDMFile` directly
 and reads it before estimation. `write_records` writes observation records with a `TDMHeader` and
 the corresponding `TDMSegmentMeta` entries.
 
 ## Build the Estimation Problem
 
-`Vary` declares the quantities to estimate and their a priori uncertainty. A scalar covariance is a
-variance applied to every component, a vector supplies diagonal variances, and a matrix supplies the
-complete covariance. These values are variances, unlike the standard deviation passed to
-`MeasurementNoise`.
+`Vary` declares the quantities to estimate and their a priori uncertainty. `sigma` is a standard
+deviation, one number for every component or a vector of one each, and `covariance` is a matrix
+for components that are correlated.
 
 The setup function below creates a fresh estimate for each method. This matters because a solve
 updates the varied spacecraft state.
 
 ```julia
-prior_variance = [1e2, 1e2, 1e2, 1e-2, 1e-2, 1e-2]
+prior_sigma = [10.0, 10.0, 10.0, 0.1, 0.1, 0.1]
 initial_offset = [1.0, -1.0, 0.5, 1e-3, -1e-3, 5e-4]
 
 function estimation_problem(; process_noise = nothing)
@@ -141,7 +136,7 @@ function estimation_problem(; process_noise = nothing)
         state,
         sat;
         guess = guess,
-        covariance = prior_variance,
+        sigma = prior_sigma,
         process_noise = process_noise,
     )
 
@@ -162,7 +157,7 @@ with their own `Vary` declarations.
 
 ## Batch Least Squares
 
-Batch least squares processes every observation on each iteration. `n_iters` limits the number of
+Batch least squares processes every observation on each iteration. `iterations` limits the number of
 linearization and correction cycles, and `tol` tests the relative correction between iterations.
 
 ```julia
@@ -171,7 +166,7 @@ batch_case = estimation_problem()
 batch_fit = solve!(
     batch_case.problem,
     records;
-    method = Batch(n_iters = 10, tol = 1e-9),
+    method = Batch(iterations = 10, tol = 1e-9),
 )
 ```
 
@@ -194,7 +189,7 @@ println("velocity sigma : ", round.(batch_fit.sigma[4:6] .* 1e6, digits = 2), " 
 `batch_fit.P_hat` and `batch_fit.sigma` cover the solve-for components in
 `batch_fit.solve_for_idx`. `batch_fit.X_hat` is the complete estimated state and parameter vector.
 
-## Sequential Estimation
+## Extended Kalman Filter
 
 The extended Kalman filter propagates the state and covariance to each observation and then applies
 a measurement update. Process noise is attached to the varied quantity because it describes
@@ -214,7 +209,7 @@ sequential_case = estimation_problem(; process_noise = process_noise)
 sequential_fit = solve!(
     sequential_case.problem,
     records;
-    method = Sequential(iterations = 1, smoother = RTS()),
+    method = EKF(iterations = 1, smoother = RTS()),
 )
 ```
 
@@ -226,7 +221,7 @@ sequential_fit = solve!(
 Larger values repeat the process from the revised initial estimate until `tol` is met or the
 iteration limit is reached.
 
-### Check the Sequential Solution
+### Check the Filter Solution
 
 Each forward-filter record contains the predicted and updated state and covariance, state
 transition matrix, Kalman gain, and prefit and postfit residuals for one observation.
@@ -235,13 +230,13 @@ transition matrix, Kalman gain, and prefit and postfit residuals for one observa
 range_postfit = [
     update.postfit[1]
     for (update, observation) in zip(sequential_fit.ekf.records, records)
-    if observation.measurement_type === :RANGE
+    if observation isa TwoWayRangeObservation
 ]
 
 doppler_postfit = [
     update.postfit[1]
     for (update, observation) in zip(sequential_fit.ekf.records, records)
-    if observation.measurement_type === :DOPPLER
+    if observation isa TwoWayDopplerObservation
 ]
 
 settled_rms(values) = begin
@@ -265,32 +260,22 @@ record intermediate values, change settings, or perform another action between u
 ```julia
 stepped_case = estimation_problem(; process_noise = process_noise)
 
-dyn, meas, obs_times, obs_data, R_per_obs =
-    build_od_closures(records, stepped_case.problem)
+kf = FilterState(stepped_case.problem)
 
-ekf = init_ekf(
-    [stepped_case.state_variable],
-    dyn,
-    meas;
-    model = stepped_case.problem,
-    R = R_per_obs[1],
-    t0 = 0.0,
-)
-
-postfit = Vector{Float64}(undef, length(obs_times))
+ordered = sort(records; by = r -> r.epoch - epoch)
+postfit = Vector{Float64}(undef, length(ordered))
 position_sigma = similar(postfit)
 
-for k in eachindex(obs_times)
-    time_update!(ekf, obs_times[k])
-    update = measurement_update!(ekf, obs_data[k]; R = R_per_obs[k])
+for k in eachindex(ordered)
+    info = step!(kf, ordered[k])
 
-    postfit[k] = update.postfit[1]
-    position_sigma[k] = sqrt(current_covariance(ekf)[1, 1])
+    postfit[k] = info.postfit
+    position_sigma[k] = kf.sigma[1]
 end
 ```
 
-The filter starts at the spacecraft epoch, `t0 = 0.0`, and propagates to the first observation.
-Starting it at the first observation would associate the a priori state with the wrong epoch.
+The filter starts at the spacecraft epoch and propagates to the first observation. Starting it at
+the first observation would associate the a priori state with the wrong epoch.
 
 ## Evaluating an Estimate
 

@@ -15,9 +15,8 @@ constraints, and reporting and plotting tools use them for data export and visua
 
 ## Installation
 
-Versions through 0.4.0 are in Julia's General registry. From the next version AstroCallbacks is
-released under the Gen Astro Source Available License, which General does not carry, so later
-versions come from the Gen Astro registry. Add both registries once, then install as usual:
+AstroCallbacks is in the Gen Astro registry and its dependencies are in Julia's General registry. Add both
+registries once, then install as usual:
 
 ```julia
 using Pkg
@@ -25,10 +24,8 @@ pkg"registry add General https://github.com/GenAstro/GenAstroRegistry.git"
 pkg"add AstroCallbacks"
 ```
 
-General is named in that command for two reasons: the dependencies live there, and Julia
-installs it by itself only while no registry is present at all, so adding the Gen Astro
-registry alone would leave it out. Installing without the Gen Astro registry resolves to 0.4.0,
-the last version General carries, and reports nothing about the newer ones.
+Versions through 0.4.0 are also in General. Without the Gen Astro registry, `pkg"add AstroCallbacks"`
+installs 0.4.0 and not the latest version.
 
 ## Quick Start
 
@@ -88,12 +85,13 @@ Every quantity takes its subject first. Quantities that depend on a frame take a
 | `position_vector`, `velocity_vector` | spacecraft or coordinate | km, km/s | yes | on a spacecraft |
 | `position_x`, `position_y`, `position_z` | spacecraft or coordinate | km | yes | on a spacecraft |
 | `position_magnitude`, `velocity_magnitude` | spacecraft or coordinate | km, km/s | yes | on a spacecraft |
+| `position_dot_velocity` | spacecraft or coordinate | km²/s | yes | no |
 | `semi_major_axis` | spacecraft or coordinate | km | yes | on a spacecraft |
 | `eccentricity` | spacecraft or coordinate | none | yes | on a spacecraft |
 | `inclination`, `raan`, `argument_of_periapsis`, `true_anomaly` | spacecraft or coordinate | rad | yes | on a spacecraft |
-| `mean_long_sma` | spacecraft or coordinate | km | yes | on a spacecraft |
+| `mean_long_sma` | spacecraft or coordinate | km | no; always Earth's true equator of date; Earth orbits only | on a spacecraft |
 | `outgoing_rla` | spacecraft or coordinate on a hyperbolic orbit | rad | yes | no |
-| `state` | spacecraft | km, km/s | no | yes |
+| `state` | spacecraft or coordinate | km, km/s | no | on a spacecraft |
 | `epoch` | spacecraft or coordinate | `Time` | no | on a spacecraft |
 | `delta_v` | maneuver | km/s | no | yes |
 | `delta_v_magnitude` | maneuver | km/s | no | yes |
@@ -156,38 +154,95 @@ is_settable(sat, position_dot_velocity)         # false
 
 ## Writing your own Quantity
 
-A quantity function takes its subject as the first argument. Custom quantities
-require no registry or subtype and work with `StopAt`, `Constraint`, `Vary`, and
-`history`. Five optional declarations provide the same capabilities as the
-shipped quantities:
+A quantity is a plain Julia function whose first argument is its subject. There is nothing to
+register and no type to subclass: once the function exists, `StopAt`, `Constraint`, `Vary` and
+`history` take it the way they take a shipped quantity. A few one-line declarations give it what
+the shipped quantities carry: a name, a unit, a period, and a way to set it.
 
-- `label(::typeof(q))`: the name it takes in a report or an error message.
-- `AstroCallbacks.subject_type(::typeof(q))`: the type of subject it reads, so `quantities` lists it for that type.
-- a method taking a coordinate system after the subject: reads it in another frame. Building it from shipped frame-aware quantities makes it frame-aware too.
-- a setter `q!(subject; to)` and one method `set_quantity!(subject, ::typeof(q); to)` that calls it: writes it, so a user can set it and a solver can vary it. `is_settable(subject, q)` then returns `true`. The setter takes the same coordinate system argument as the reader, if the reader takes one.
-- `output_partial(subject, ::typeof(q))`: its derivative with respect to the subject's state, so a solver uses it instead of automatic differentiation.
+The example below builds the argument of latitude, u = ω + ν, the angle from the ascending node to
+the spacecraft, which Epicycle does not ship.
+
+### Read it
 
 ```julia
-# Geocentric latitude, in radians, in any coordinate system; the spacecraft's own by default
-geocentric_latitude(sc, cs) = asin(position_z(sc, cs) / position_magnitude(sc, cs))
-geocentric_latitude(sc)     = geocentric_latitude(sc, frame_of(sc))
-AstroCallbacks.label(::typeof(geocentric_latitude)) = "Geocentric latitude"
-AstroCallbacks.subject_type(::typeof(geocentric_latitude)) = Spacecraft
+argument_of_latitude(sc, cs) = mod2pi(argument_of_periapsis(sc, cs) + true_anomaly(sc, cs))
+argument_of_latitude(sc)     = argument_of_latitude(sc, frame_of(sc))
 
-geocentric_latitude(sat, EarthMJ2000Ec)
-quantities(Spacecraft, Main)             # the quantities this script has defined
+argument_of_latitude(sat)                  # in the spacecraft's own coordinate system
+argument_of_latitude(sat, EarthMJ2000Ec)   # in another one
+```
 
-# A settable quantity: the drag area on the spacecraft's drag geometry, in m²
+The coordinate system as the second argument makes the quantity frame-aware. Because it is built
+from quantities that are frame-aware already, it is read correctly in any coordinate system.
+Leave the subject's type unannotated: `history` calls the quantity on each recorded sample, which
+is not a `Spacecraft`.
+
+### Describe it
+
+```julia
+AstroCallbacks.label(::typeof(argument_of_latitude))        = "Argument of latitude"
+AstroCallbacks.unit(::typeof(argument_of_latitude))         = "rad"
+AstroCallbacks.cycle(::typeof(argument_of_latitude))        = 2π
+AstroCallbacks.subject_type(::typeof(argument_of_latitude)) = Spacecraft
+```
+
+Each declaration is optional, and each adds one thing.
+
+- `label` names the quantity in reports, in the solver's status display and in error messages.
+  A collocation phase also uses it to recognize the function as a quantity, so that
+  `Constraint(argument_of_latitude, phase; at = Final(), ...)` reads it from the endpoint state.
+- `unit` is shown beside its values in the solver's status display. It is written
+  `AstroCallbacks.unit` because it is not exported; Unitful exports a `unit` as well.
+- `cycle` declares that the value wraps, here every 2π. A stop needs it. Without it,
+  `StopAt(argument_of_latitude, sat; equals = 0.1)` started at u = 6.0 treats the jump from 2π to
+  0 as a crossing and stops there, instead of at 0.1.
+- `subject_type` lists the quantity in `quantities(Spacecraft, Main)`.
+
+### Set it
+
+```julia
+argument_of_latitude!(sc, cs; to) =
+    true_anomaly!(sc, cs; to = to - argument_of_periapsis(sc, cs))
+argument_of_latitude!(sc; to) = argument_of_latitude!(sc, frame_of(sc); to = to)
+AstroCallbacks.set_quantity!(sc::Spacecraft, ::typeof(argument_of_latitude), cs...; to) =
+    argument_of_latitude!(sc, cs...; to = to)
+
+argument_of_latitude!(sat; to = 1.0)       # moves true anomaly; the other elements are held
+is_settable(sat, argument_of_latitude)     # true
+```
+
+The setter, `argument_of_latitude!`, is what a user calls. The `set_quantity!` method is what a
+solver calls, so it is what lets `Vary` change the quantity. It takes the same coordinate system
+argument as the reader.
+
+### Use it
+
+```julia
+# Stop at u = 0.1, past the wrap at 2π
+propagate!(prop, sat, StopAt(argument_of_latitude, sat; equals = 0.1))
+
+# Read it over the recorded history
+t, u = history(Calc(epoch, sat), Calc(argument_of_latitude, sat))
+
+# Let a solver change it: find the descending node, where u = π
+Event(name = "Node", event = () -> nothing,
+      vars  = [Vary(argument_of_latitude, sat; guess = 2.5, lower_bound = 1.0, upper_bound = 4.0)],
+      funcs = [Constraint(position_z, sat; equals = 0.0)])
+```
+
+### A quantity that is not computed from the state
+
+A quantity can read any property of its subject, such as the drag area:
+
+```julia
 drag_area(sc) = sc.drag.drag_area
 drag_area!(sc::Spacecraft; to::Real) =
     (sc.drag = SphericalDrag(c_d = sc.drag.c_d, drag_area = to); sc)
 AstroCallbacks.set_quantity!(sc::Spacecraft, ::typeof(drag_area); to) = drag_area!(sc; to = to)
-
-dragged = Spacecraft(drag = SphericalDrag(c_d = 2.2, drag_area = 4.0))
-is_settable(dragged, drag_area)          # true, so AstroSolve can vary it
-drag_area!(dragged; to = 5.0)
-drag_area(dragged)
 ```
+
+It works in `StopAt`, `Constraint` and `Vary`, but not in `history`. A history records each
+sample's epoch, position, velocity and coordinate system, and not the spacecraft's properties.
 
 ## Defining a quantity for later evaluation
 
@@ -208,50 +263,6 @@ q()
 other = Spacecraft(state = CartesianState([0.0, 7000.0, 0.0, -5.3, 0.0, 5.3]),
                    time  = Time("2024-01-01T12:00:00", UTC(), ISOT()))
 reapply(q, other)                    
-```
-
-## Legacy Calc Interface
-
-!!! note "Deprecation Notice"
-
-    This interface will be deprecated in a future release.
-
-AstroCallbacks also provides an older form, the "Calcs": structs that pair a subject with a calculation tag, such as `OrbitCalc(sc, SMA())`. `StopAt` and the solvers still accept it, and existing scripts keep working. It cannot name a coordinate system, so new scripts use the quantities above. The OrbitCalc interface will be deprecated in a future release.
-
-Each supports reading its quantity and, where defined, writing a target value for
-optimization.
-
-- **OrbitCalc**: Semi-major axis, eccentricity, inclination, incoming/outgoing asymptotes, periapsis conditions, and other orbital properties
-- **BodyCalc**: Celestial body gravitational parameter
-- **ManeuverCalc**: Δv components and magnitude
-
-```julia
-using AstroCallbacks, AstroStates, AstroModels, AstroEpochs, AstroUniverse, AstroManeuvers
-
-# Create a spacecraft with orbital state
-sc = Spacecraft(state = CartesianState([7000.0, 0.0, 0.0, 0.0, 7.5, 0.0]),
-                time = Time("2024-01-01T12:00:00", UTC(), ISOT()),
-                mass = 1000.0)
-
-# Get semi-major axis from current state
-sma_calc = OrbitCalc(sc, SMA())
-a = get_calc(sma_calc)
-set_calc!(sma_calc, 10000.0)
-
-# Set target incoming asymptote (rp = 6900, C3 = 14.0)
-hyp = OrbitCalc(sc, IncomingAsymptote())
-set_calc!(hyp, [6900.0, 14.0, 0.0, 0.0, 0.0, 0.0])
-
-# Set and get Earth's mu
-mu_calc = BodyCalc(earth, GravParam())
-μ = get_calc(mu_calc)
-set_calc!(mu_calc, 3.986e5)
-
-# Set and get maneuver elements
-toi = ImpulsiveManeuver()
-dvvec_calc = ManeuverCalc(toi, sc, DeltaVVector())
-Δv = get_calc(dvvec_calc)
-set_calc!(dvvec_calc, [0.2, 0.3, 0.4])
 ```
 
 ```@index

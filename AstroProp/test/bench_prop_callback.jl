@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: LicenseRef-GenAstro-SourceAvailable-1.0
 #
 # Benchmark: same LEO + Exponential-drag prop as bench_prop_exponential.jl, but propagated
-# until the Brouwer mean SMA decays to 6708 km. The MeanSMA callback is evaluated at every
+# until the Brouwer mean SMA decays to 6708 km. The mean SMA stop is evaluated at every
 # integration step and fires exactly once (at the stop condition).
 #
 # Not 1:1 with GMAT: this runs to a physical condition instead of a fixed 30-day window.
@@ -15,7 +15,7 @@
 
 using AstroProp
 using AstroModels, AstroStates, AstroEpochs
-using AstroCallbacks: MeanSMA
+using AstroCallbacks: mean_long_sma
 using AstroUniverse: earth
 using OrdinaryDiffEqVerner: Vern9
 using BenchmarkTools
@@ -48,7 +48,7 @@ end
 
 function run_once(sat, prop)
     return propagate!(prop, sat,
-        StopAt(sat, MeanSMA(), MEAN_SMA_TARGET; direction=-1))
+        StopAt(mean_long_sma, sat; equals = MEAN_SMA_TARGET, direction=-1))
 end
 
 # ── Warmup + a reference run for step count and end conditions ───────────────
@@ -64,7 +64,7 @@ println("  Final time:    ", round(tf_ref_days; digits=3), " days")
 println("  Final state:   ", yf_ref)
 
 # ── Benchmark ────────────────────────────────────────────────────────────────
-println("\nBenchmarking propagate! to MeanSMA = $(MEAN_SMA_TARGET) km ...")
+println("\nBenchmarking propagate! to a mean SMA of $(MEAN_SMA_TARGET) km ...")
 b = @benchmark run_once(sat, prop) setup=(sat = make_sat(); prop = make_prop()) evals=1 samples=5 seconds=600
 
 show(stdout, MIME"text/plain"(), b)

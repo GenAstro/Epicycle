@@ -143,6 +143,22 @@ function _param_jac_ctx!(out::AbstractVector, force, tag, t, y, sc, params)
     applicable(param_jac!, out, force, tag, t, y, sc) && return param_jac!(out, force, tag, t, y, sc)
     return param_jac!(reshape(out, :, 1), force, tag, t, y, sc)
 end
+# The tag says which quantity; the model says whose. A force that can depend on the same quantity of
+# several models, as gravity does on the μ of several bodies, adds a method here for the model.
+_param_jac_of!(out, force, model, tag, t, y, sc, params) = _param_jac_ctx!(out, force, tag, t, y, sc, params)
+
+# A mass is one spacecraft's: another's does not move this one.
+_param_jac_of!(out, force, model::Spacecraft, tag::Mass, t, y, sc, params) =
+    model === sc ? _param_jac_ctx!(out, force, tag, t, y, sc, params) : nothing
+
+# A force on the spacecraft's surface gives an acceleration proportional to 1/m, so ∂a/∂m = −a/m. The
+# mass is constant through an integration: an impulsive burn in a trajectory does not change it.
+function _inverse_mass_partial!(out::AbstractVector, force, t, y, sc, params)
+    acc = zeros(eltype(out), 6)
+    accel_eval!(force, t, y, acc, sc, params)
+    out[4:6] .-= view(acc, 4:6) ./ total_mass(sc)
+    return nothing
+end
 
 """
     accel_and_jac!(acc, jac, force, t, y, sc, params)

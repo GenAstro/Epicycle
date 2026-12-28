@@ -88,71 +88,58 @@ reapply(q, another_sat)
 reapply(c::Calc, subject) = c.f(subject, Base.tail(c.args)...)
 
 """
-Evaluating a `Calc` is calling it, so it works anywhere `get_calc` is used —
-which is what lets a stopping condition take one with no other change.
-"""
-get_calc(c::Calc) = c()
+    set_quantity!(c::Calc; to)
 
-"""
-Write a value back through the quantity's own setter.
+Write `to` through the quantity's own setter, on the subject and dependencies `c` holds.
 
-This is the half of the interface a solver needs and a report does not. There
-is no second vocabulary for it: reading dispatches on the subject and so does
-writing, through `set_quantity!(subject, quantity, deps...; to = value)`, so
-`Vary(delta_v, toi)` names the quantity once and gets both directions.
+This is the half a solver needs and a report does not. There is no second vocabulary for it:
+`set_quantity!(c; to)` is `set_quantity!(subject, quantity, deps...; to)` with the parts `c`
+holds, so `Vary(delta_v, toi)` names the quantity once and gets both directions.
+
+# Returns
+What the quantity's setter returns. Throws an `ArgumentError` when the quantity has no setter for
+the subject.
+
+# Example
+```julia
+set_quantity!(Calc(delta_v, toi); to = [0.1, 0.0, 0.0])
+```
 """
-function set_calc!(c::Calc, value)
-    EpicycleBase.is_settable(first(c.args), c.f, Base.tail(c.args)...) ||
-        throw(ArgumentError(
-            "$(EpicycleBase.label(c.f)) cannot be set on a " *
-            "$(nameof(typeof(first(c.args)))); a solver can vary only a quantity " *
-            "that has a `set_quantity!` method for its subject."))
-    return EpicycleBase.set_quantity!(first(c.args), c.f, Base.tail(c.args)...; to = value)
+function EpicycleBase.set_quantity!(c::Calc; to)
+    is_settable(c) || throw(ArgumentError(
+        "$(EpicycleBase.label(c.f)) cannot be set on a " *
+        "$(nameof(typeof(first(c.args)))); a solver can vary only a quantity " *
+        "that has a `set_quantity!` method for its subject."))
+    return EpicycleBase.set_quantity!(first(c.args), c.f, Base.tail(c.args)...; to = to)
 end
 
 """
-    calc_numvars(calc) -> Int
+    is_settable(c::Calc) -> Bool
 
-Number of scalar values produced by a calculation.
+Whether the quantity `c` holds can be written back to its subject.
 
 # Returns
-The vector length, or `1` for a scalar quantity.
+`true` when a matching `set_quantity!` method exists, otherwise `false`.
 
 # Example
 ```julia
-calc_numvars(Calc(position_vector, sat))
+is_settable(Calc(delta_v, toi))    # true
 ```
 """
-calc_numvars(c::Calc) = (v = c(); v isa AbstractVector ? length(v) : 1)
-
-"""
-    calc_is_settable(calc) -> Bool
-
-Whether the calculation can write a value back to its subject.
-
-# Returns
-`true` when a matching setter exists, otherwise `false`.
-
-# Example
-```julia
-calc_is_settable(Calc(delta_v, toi))
-```
-"""
-calc_is_settable(c::Calc) =
+EpicycleBase.is_settable(c::Calc) =
     EpicycleBase.is_settable(first(c.args), c.f, Base.tail(c.args)...)
 
-# The same two questions asked of the older stack, so a caller need not know
-# which kind of calc it holds.
-calc_numvars(c::AbstractCalc) =
-    Base.hasproperty(c, :var) ? calc_numvars(getproperty(c, :var)) : 1
-calc_is_settable(c::AbstractCalc) =
-    Base.hasproperty(c, :var) ? calc_is_settable(getproperty(c, :var)) : false
+"""
+    calc_numvars(c::Calc) -> Int
+
+Number of scalar values the quantity `c` holds produces: the vector length, or `1` for a scalar.
+"""
+calc_numvars(c::Calc) = (v = c(); v isa AbstractVector ? length(v) : 1)
 
 """The quantity's own label, so a `Calc` names itself in a report."""
 EpicycleBase.label(c::Calc) = EpicycleBase.label(c.f)
 
-"""Traits pass through to the quantity, so a `Calc` on an angle remains cyclic."""
-EpicycleBase.is_cyclic(c::Calc) = EpicycleBase.is_cyclic(c.f)
+"""Traits pass through to the quantity, so a `Calc` on an angle repeats as the angle does."""
 EpicycleBase.cycle(c::Calc)     = EpicycleBase.cycle(c.f)
 EpicycleBase.tag(c::Calc)       = EpicycleBase.tag(c.f)
 

@@ -25,7 +25,7 @@ using AstroManeuvers
             @test contains(output, "Event(\"test_event\"; 0 vars, 0 funcs)")
         end
         
-        @testset "Event with SolverVariable (DeltaVVector)" begin
+        @testset "Event with SolverVariable (delta_v)" begin
             # Create a test spacecraft and maneuver
             sc = Spacecraft(
                 state = CartesianState([7000.0, 300.0, 0.0, 0.0, 7.5, 1.0]),
@@ -33,12 +33,12 @@ using AstroManeuvers
             )
             
             man = ImpulsiveManeuver(axes = VNB(), element1 = 0.1, element2 = 0.2, element3 = 0.3)
-            calc = ManeuverCalc(man, sc, DeltaVVector())
+            calc = Calc(delta_v, man)
             sv = SolverVariable(calc = calc, name = "delta_v", 
                                lower_bound = [-1.0, -1.0, -1.0], 
                                upper_bound = [1.0, 1.0, 1.0])
             
-            # Event with one DeltaVVector variable (should show 3 vars)
+            # Event with one delta_v variable (should show 3 vars)
             event = Event(name = "maneuver", vars = [sv])
             output = string(event)
             @test contains(output, "Event(\"maneuver\"; 3 vars, 0 funcs)")
@@ -51,13 +51,13 @@ using AstroManeuvers
                 time  = Time("2020-09-21T12:23:12", TAI(), ISOT()),
             )
             
-            # Create DeltaVVector variable (3 scalar vars)
+            # Create delta_v variable (3 scalar vars)
             man = ImpulsiveManeuver(axes = VNB(), element1 = 0.1, element2 = 0.2, element3 = 0.3)
-            calc_dv = ManeuverCalc(man, sc, DeltaVVector())
+            calc_dv = Calc(delta_v, man)
             sv_dv = SolverVariable(calc = calc_dv, name = "delta_v")
             
             # Create scalar variable (1 scalar var)
-            calc_ecc = OrbitCalc(sc, Ecc())
+            calc_ecc = Calc(eccentricity, sc)
             sv_ecc = SolverVariable(calc = calc_ecc, name = "eccentricity")
             
             # Event with both variables (should show 4 total vars)
@@ -81,7 +81,7 @@ using AstroManeuvers
     
     @testset "SolverVariable show method" begin
         
-        @testset "DeltaVVector SolverVariable" begin
+        @testset "delta_v SolverVariable" begin
             # Create test spacecraft
             sc = Spacecraft(
                 state = CartesianState([7000.0, 300.0, 0.0, 0.0, 7.5, 1.0]),
@@ -89,7 +89,7 @@ using AstroManeuvers
             )
             
             man = ImpulsiveManeuver(axes = VNB(), element1 = 0.1, element2 = 0.2, element3 = 0.3)
-            calc = ManeuverCalc(man, sc, DeltaVVector())
+            calc = Calc(delta_v, man)
             sv = SolverVariable(
                 calc = calc, 
                 name = "test_delta_v",
@@ -105,7 +105,7 @@ using AstroManeuvers
             output = String(take!(io))
             
             # Test key components of output
-            @test contains(output, "SolverVariable(ManeuverCalc")
+            @test contains(output, "SolverVariable(Calc(Delta-V))")
             @test contains(output, "numvars:     3")
             @test contains(output, "lower_bound: [-2.0, -1.0, -0.5]")
             @test contains(output, "upper_bound: [2.0, 1.0, 0.5]")
@@ -121,7 +121,7 @@ using AstroManeuvers
                 time  = Time("2020-09-21T12:23:12", TAI(), ISOT()),
             )
             
-            calc = OrbitCalc(sc, Ecc())
+            calc = Calc(eccentricity, sc)
             sv = SolverVariable(
                 calc = calc,
                 name = "orbital_eccentricity", 
@@ -137,7 +137,7 @@ using AstroManeuvers
             output = String(take!(io))
             
             # Test key components
-            @test contains(output, "SolverVariable(OrbitCalc")
+            @test contains(output, "SolverVariable(Calc(Eccentricity))")
             @test contains(output, "numvars:     1")
             @test contains(output, "lower_bound: [0.0]")
             @test contains(output, "upper_bound: [0.99]")
@@ -153,7 +153,7 @@ using AstroManeuvers
                 time  = Time("2020-09-21T12:23:12", TAI(), ISOT()),
             )
             
-            calc = OrbitCalc(sc, Ecc())
+            calc = Calc(eccentricity, sc)
             sv = SolverVariable(calc = calc)  # Using defaults
             
             # Capture output
@@ -162,7 +162,7 @@ using AstroManeuvers
             output = String(take!(io))
             
             # Test that output includes the expected structure
-            @test contains(output, "SolverVariable(OrbitCalc")
+            @test contains(output, "SolverVariable(Calc(Eccentricity))")
             @test contains(output, "numvars:")
             @test contains(output, "lower_bound:")
             @test contains(output, "upper_bound:")
@@ -189,7 +189,7 @@ using AstroManeuvers
             )
             
             man = ImpulsiveManeuver(axes = VNB(), element1 = 0.1, element2 = 0.2, element3 = 0.3)
-            calc = ManeuverCalc(man, sc, DeltaVVector())
+            calc = Calc(delta_v, man)
             sv = SolverVariable(calc = calc, name = "test_dv")
             
             event = Event(name = "consistency_test", vars = [sv])

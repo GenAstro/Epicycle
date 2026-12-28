@@ -55,10 +55,12 @@ acc = zeros(6)
     acc = zeros(6)
     compute_point_mass_gravity!(t,posvel,acc,earth,(moon,sun))
 
-    # Extract acceleration (skip velocity part): truth date is from GMAT
-    acc_expected = [posvel[4], posvel[5], posvel[6], -8.793174990480165e-07 , -7.275450071077514e-08 , 1.812613891537005e-06 ]
+    # Truth data is from GMAT, km/s²
+    acc_expected = [-8.793174990480165e-07 , -7.275450071077514e-08 , 1.812613891537005e-06 ]
 
-    @test isapprox(acc, acc_expected; rtol=1e-12)
+    # The acceleration alone: beside km/s of velocity its error would not show.
+    @test isapprox(acc[4:6], acc_expected; rtol=1e-12)
+    @test acc[1:3] == posvel[4:6]
 
 end
 
@@ -87,10 +89,12 @@ end
     acc = zeros(6)
     compute_point_mass_gravity!(t,posvel,acc,earth,(moon,sun);include_center = false)
 
-    # Extract acceleration (skip velocity part): truth date is from GMAT
-    acc_expected = [posvel[4], posvel[5], posvel[6], 9.312960128176688e-09, 1.610854520684418e-08, 3.535297318461839e-08]
+    # Truth data is from GMAT, km/s²
+    acc_expected = [9.312960128176688e-09, 1.610854520684418e-08, 3.535297318461839e-08]
 
-    @test isapprox(acc, acc_expected; rtol=1e-12)
+    # The acceleration alone: beside km/s of velocity its error would not show.
+    @test isapprox(acc[4:6], acc_expected; rtol=1e-12)
+    @test acc[1:3] == posvel[4:6]
 
 end
 
@@ -202,10 +206,12 @@ acc = zeros(6)
     acc = zeros(6)
     compute_point_mass_gravity!(t,posvel,acc,moon,(earth,sun))
 
-    # Extract acceleration (skip velocity part): truth date is from GMAT
-    acc_expected = [posvel[4], posvel[5], posvel[6], -4.270867892330212e-06 , -0.0008658160451536338, -0.0001431876516428954];
+    # Truth data is from GMAT, km/s²
+    acc_expected = [-4.270867892330212e-06 , -0.0008658160451536338, -0.0001431876516428954];
 
-    @test isapprox(acc, acc_expected; rtol=1e-14)
+    # The acceleration alone: beside km/s of velocity its error would not show.
+    @test isapprox(acc[4:6], acc_expected; rtol=1e-12)
+    @test acc[1:3] == posvel[4:6]
 
 end
 
@@ -337,7 +343,7 @@ end
     prop    = OrbitPropagator(forces, integ)
 
     # Propagate to apoapsis
-    propagate!(prop, sat, StopAt(sat, PosDotVel(), 0.0; direction=-1))
+    propagate!(prop, sat, StopAt(position_dot_velocity, sat; equals = 0.0, direction=-1))
 
     # Verify history was populated
     @test !isempty(sat.history)
@@ -392,8 +398,8 @@ end
     integ   = IntegratorConfig(Tsit5(); dt = 10.0, reltol = 1e-9, abstol = 1e-9)
     prop    = OrbitPropagator(forces, integ)
 
-    sol_default = propagate!(prop, sat_default, StopAt(sat_default, PosDotVel(), 0.0; direction=-1))
-    sol_nohist  = propagate!(prop, sat_nohist,  StopAt(sat_nohist,  PosDotVel(), 0.0; direction=-1))
+    sol_default = propagate!(prop, sat_default, StopAt(position_dot_velocity, sat_default; equals = 0.0, direction=-1))
+    sol_nohist  = propagate!(prop, sat_nohist,  StopAt(position_dot_velocity, sat_nohist; equals = 0.0, direction=-1))
 
     # Contract with save_history = true: one segment appended per propagate! call.
     @test !isempty(sat_default.history)
@@ -408,7 +414,7 @@ end
     @test sat_nohist.time.tt.jd  > Time("2015-09-21T12:23:12", TAI(), ISOT()).tt.jd
 
     # A second propagation on the same spacecraft still doesn't accumulate history.
-    propagate!(prop, sat_nohist, StopAt(sat_nohist, PosDotVel(), 0.0; direction=+1))
+    propagate!(prop, sat_nohist, StopAt(position_dot_velocity, sat_nohist; equals = 0.0, direction=+1))
     @test isempty(sat_nohist.history)
 
     # The returned ODESolution still carries the full trajectory — the fast path only
@@ -442,9 +448,9 @@ end
     initial_state2 = to_posvel(sat2)
 
     # Propagate both spacecraft until sat2 reaches periapsis
-    sol = propagate!(prop, [sat1, sat2], StopAt(sat2, PosDotVel(), 0.0; direction=+1))
+    sol = propagate!(prop, [sat1, sat2], StopAt(position_dot_velocity, sat2; equals = 0.0, direction=+1))
 
-    propagate!(prop, sat3, StopAt(sat3, PosDotVel(), 0.0; direction=+1))
+    propagate!(prop, sat3, StopAt(position_dot_velocity, sat3; equals = 0.0, direction=+1))
 
     # Verify sat2 and sat3 reach the same final state
     final_state2 = to_posvel(sat2)
@@ -458,7 +464,7 @@ end
     @test !isapprox(initial_state1, final_state1; rtol=1e-6)
     @test !isapprox(initial_state2, final_state2; rtol=1e-6)
 
-    # Verify sat2 is at periapsis (PosDotVel ≈ 0)
+    # Verify sat2 is at periapsis (position_dot_velocity ≈ 0)
     pos2 = final_state2[1:3]
     vel2 = final_state2[4:6]
     pos_dot_vel = dot(pos2, vel2)
@@ -495,10 +501,10 @@ end
     initial_z = initial_state[3]
 
     # Define multiple stopping conditions
-    x_calc = OrbitCalc(sat, PosX())
-    z_calc = OrbitCalc(sat, PosZ())
-    stop_x = StopAt(sat, PosX(), 0.0)  # Cross X=0 plane
-    stop_z = StopAt(sat, PosZ(), 0.0)  # Cross Z=0 plane (equatorial)
+    x_calc = Calc(position_x, sat)
+    z_calc = Calc(position_z, sat)
+    stop_x = StopAt(position_x, sat; equals = 0.0)  # Cross X=0 plane
+    stop_z = StopAt(position_z, sat; equals = 0.0)  # Cross Z=0 plane (equatorial)
 
     # Propagate with multiple stops - should stop at whichever occurs first
     sol = propagate!(prop, sat, stop_x, stop_z)
@@ -508,8 +514,8 @@ end
     @test !isapprox(initial_state, final_state; rtol=1e-6)
 
     # Check which condition was triggered
-    final_x = get_calc(x_calc)
-    final_z = get_calc(z_calc)
+    final_x = x_calc()
+    final_z = z_calc()
 
     # One of the stopping conditions should be satisfied (within tolerance)
     x_satisfied = abs(final_x) < 1e-6
@@ -536,3 +542,7 @@ include("test_correctness_force_partials.jl")
 include("test_correctness_ode_problem_time.jl")
 include("test_correctness_quantity_ad.jl")
 include("test_correctness_frame_propagation.jl")
+include("test_correctness_trajectory.jl")
+include("test_correctness_stops.jl")
+include("test_correctness_body_mu.jl")
+include("test_correctness_mass.jl")

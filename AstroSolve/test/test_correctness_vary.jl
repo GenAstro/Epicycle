@@ -47,8 +47,8 @@ end
 end
 
 @testset "the subject is the maneuver, not the spacecraft" begin
-    # The old ManeuverCalc took both; the spacecraft was never used to evaluate
-    # a delta-V. Vary names one subject, in the slot every spec uses.
+    # A delta-V does not depend on a spacecraft, so Vary names one subject, in
+    # the slot every spec uses.
     man = _v_burn()
     v   = Vary(delta_v, man)
     @test AstroCallbacks._subjects_from_calc(v.calc) === (man,)
@@ -68,22 +68,22 @@ end
 end
 
 @testset "Vary and SolverVariable describe the same thing" begin
-    # Vary is the quantity spelling of what SolverVariable already was, so the
-    # two must produce the same numbers. When the tag stack goes, this goes.
+    # Vary builds a SolverVariable on a Calc, so the two spellings must produce
+    # the same numbers.
     man_a, man_b = _v_burn(), _v_burn()
     sat = Spacecraft(CartesianState([7000.0, 0.0, 1300.0, 0.0, 7.35, 1.0]),
                      Time(2458849.5, 0.0, TDB(), JD());
                      coord_sys = CoordinateSystem(earth, ICRF()))
 
-    new_way = Vary(delta_v, man_a; lower_bound = [0.0, 0.0, 0.0], upper_bound = [8.0, 8.0, 8.0])
-    old_way = SolverVariable(calc = ManeuverCalc(man_b, sat, DeltaVVector()),
+    by_vary = Vary(delta_v, man_a; lower_bound = [0.0, 0.0, 0.0], upper_bound = [8.0, 8.0, 8.0])
+    by_constructor = SolverVariable(calc = Calc(delta_v, man_b),
                              lower_bound = [0.0, 0.0, 0.0],
                              upper_bound = [8.0, 8.0, 8.0])
 
-    @test new_way.numvars     == old_way.numvars
-    @test get_sol_var(new_way) == get_sol_var(old_way)
+    @test by_vary.numvars     == by_constructor.numvars
+    @test get_sol_var(by_vary) == get_sol_var(by_constructor)
 
-    set_sol_var(new_way, [1.5, 2.5, 3.5])
-    set_sol_var(old_way, [1.5, 2.5, 3.5])
-    @test get_sol_var(new_way) == get_sol_var(old_way)
+    set_sol_var(by_vary, [1.5, 2.5, 3.5])
+    set_sol_var(by_constructor, [1.5, 2.5, 3.5])
+    @test get_sol_var(by_vary) == get_sol_var(by_constructor)
 end

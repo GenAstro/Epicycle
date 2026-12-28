@@ -11,7 +11,7 @@ using AstroEpochs
 using AstroStates
 using AstroUniverse
 using AstroModels: Spacecraft, to_posvel, set_posvel!
-using AstroCallbacks: OrbitCalc, PosMag, PosDotVel
+using AstroCallbacks: position_dot_velocity
 using AstroProp
 
 # Helpers
@@ -60,7 +60,7 @@ end
 
     # _infer_direction: state-only stop under :infer → defaults to :forward (covers that branch).
     sat = make_sat()
-    sol = propagate!(prop, sat, StopAt(sat, PosDotVel(), 0.0; direction=+1); direction=:infer)
+    sol = propagate!(prop, sat, StopAt(position_dot_velocity, sat; equals = 0.0, direction=+1); direction=:infer)
     @test sol.retcode in (ReturnCode.Success, ReturnCode.Terminated)
 
     # _compute_tf: StopAt direction contradicts the inferred propagation direction → error.
@@ -75,3 +75,19 @@ end
 end
 
 nothing
+
+@testset "dt is the first step, in seconds" begin
+    @test IntegratorConfig(Tsit5()).dt == 5000.0
+    @test IntegratorConfig(Tsit5(); dt = 60).dt === 60.0
+    err = try IntegratorConfig(Tsit5(); dt = nothing); nothing catch e; e end
+    @test err isa TypeError && occursin("dt", sprint(showerror, err))
+
+    sat() = Spacecraft(state = CartesianState([7000.0, 300.0, 0.0, 0.0, 7.5, 0.03]),
+                       time = Time("2015-09-21T12:23:12", TAI(), ISOT()))
+    prop = OrbitPropagator(ForceModel(PointMassGravity(earth, ())),
+                           IntegratorConfig(Tsit5(); dt = 10.0, reltol = 1e-9, abstol = 1e-9))
+    steps(; kw...) = (sc = sat(); diff(propagate!(prop, sc, StopAt(sc, PropDurationSeconds(), 600.0); kw...).t))
+    adaptive = steps()
+    @test adaptive[1] ≈ 10.0 && maximum(adaptive) > 20.0
+    @test all(≈(10.0), steps(; adaptive = false))
+end

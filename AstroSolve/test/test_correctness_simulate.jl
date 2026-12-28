@@ -48,22 +48,25 @@ _sim_tracking(gs, sc) = AbstractMeasurement[
     TwoWayRange(SignalPath(gs, sc, gs);   noise = MeasurementNoise(_SIM_SIG_R)),
     TwoWayDoppler(SignalPath(gs, sc, gs); noise = MeasurementNoise(_SIM_SIG_D))]
 
+# The epoch `s` seconds after the spacecraft's.
+_sim_at(s) = _SIM_EPOCH + s / 86400
+
 @testset "simulate — a record per measurement per epoch, in time order" begin
     gs, sc = _sim_station(), _sim_sc()
     times  = 60.0:60.0:600.0
-    recs   = simulate(_sim_tracking(gs, sc), sc, _sim_prop(), times)
+    recs   = simulate(_sim_tracking(gs, sc), _sim_prop(); span = (_sim_at(60), _sim_at(600)), dt = 60.0)
 
     # With no elevation cutoff every epoch yields both measurements.
     @test length(recs) == 2 * length(times)
-    @test count(r -> r.measurement_type === :RANGE, recs) == length(times)
-    @test count(r -> r.measurement_type === :DOPPLER, recs) == length(times)
-    @test all(r -> r.participant_1 == "DSS-14", recs)
-    @test issorted([Float64(r.t_receive - _SIM_EPOCH) for r in recs])
+    @test count(r -> r isa TwoWayRangeObservation, recs) == length(times)
+    @test count(r -> r isa TwoWayDopplerObservation, recs) == length(times)
+    @test all(r -> r.participants[1] == "DSS-14", recs)
+    @test issorted([Float64(r.epoch - _SIM_EPOCH) for r in recs])
 
     # The epochs are the ones asked for. The tolerance is microseconds because an epoch is a
     # Julian date in days, which resolves to about that in double precision.
-    range_times = [Float64(r.t_receive - _SIM_EPOCH) * 86400.0
-                   for r in recs if r.measurement_type === :RANGE]
+    range_times = [Float64(r.epoch - _SIM_EPOCH) * 86400.0
+                   for r in recs if r isa TwoWayRangeObservation]
     @test range_times ≈ collect(times) atol = 1e-4
 
     # The spacecraft handed in is left at its epoch: simulation flies a copy.
@@ -71,49 +74,63 @@ _sim_tracking(gs, sc) = AbstractMeasurement[
     @test to_posvel(sc) == _SIM_TRUTH
 end
 
+@testset "simulate — the epochs run from start every step, to the last at or before stop" begin
+    gs, sc = _sim_station(), _sim_sc()
+    range_only = _sim_tracking(gs, sc)[1:1]
+    seconds(recs) = [AstroSolve._seconds_between(_SIM_EPOCH, r.epoch) for r in recs]
+
+    # Start is observed, and a stop off the grid is not.
+    @test seconds(simulate(range_only, _sim_prop(); span = (_sim_at(0), _sim_at(650)), dt = 60.0, noise = false)) ≈
+          0.0:60.0:600.0 atol = 1e-9
+    # A stop on the grid is, and a stop equal to start gives that one epoch.
+    @test length(simulate(range_only, _sim_prop(); span = (_sim_at(0), _sim_at(600)), dt = 60.0)) == 11
+    @test length(simulate(range_only, _sim_prop(); span = (_sim_at(120), _sim_at(120)), dt = 60.0)) == 1
+end
+
 @testset "simulate — a noiseless record is the predictor the estimator uses" begin
     # Truth: the observed value with `noise = false` is the same number the estimator computes for
     # the same state and epoch, so a fit of it has identically zero residual.
     gs, sc = _sim_station(), _sim_sc()
-    recs = simulate(_sim_tracking(gs, sc), sc, _sim_prop(), [300.0, 600.0]; noise = false)
+    recs = simulate(_sim_tracking(gs, sc), _sim_prop(); at = [_sim_at(300), _sim_at(600)], noise = false)
 
     truth = _sim_sc()
     propagate!(_sim_prop(), truth, StopAt(truth, PropDurationSeconds(), 300.0))
     y = to_posvel(truth)
     specs = _sim_tracking(gs, truth)
-    @test recs[1].observed ≈ AstroSolve.BatchLeastSquares._predict(specs[1], y, truth.time, truth) atol = 1e-9
-    @test recs[2].observed ≈ AstroSolve.BatchLeastSquares._predict(specs[2], y, truth.time, truth) atol = 1e-12
+    at(y, t) = p -> p isa Spacecraft ? y : vcat(AstroModels.get_state(p, t)...)
+    @test recs[1].value ≈ AstroSolve.predict(specs[1], truth.time, at(y, truth.time)) atol = 1e-9
+    @test recs[2].value ≈ AstroSolve.predict(specs[2], truth.time, at(y, truth.time)) atol = 1e-10
 
     # Noise is added when asked for, and it is the size the measurement declares.
-    noisy = simulate(_sim_tracking(gs, sc), sc, _sim_prop(), [300.0, 600.0]; seed = 1)
-    @test noisy[1].observed != recs[1].observed
-    @test abs(noisy[1].observed - recs[1].observed) < 10 * _SIM_SIG_R
+    noisy = simulate(_sim_tracking(gs, sc), _sim_prop(); at = [_sim_at(300), _sim_at(600)], seed = 1)
+    @test noisy[1].value != recs[1].value
+    @test abs(noisy[1].value - recs[1].value) < 10 * _SIM_SIG_R
 end
 
 @testset "simulate — a seed repeats a run, and a different seed does not" begin
     gs, sc = _sim_station(), _sim_sc()
-    a = simulate(_sim_tracking(gs, sc), sc, _sim_prop(), 60.0:60.0:300.0; seed = 42)
-    b = simulate(_sim_tracking(gs, sc), sc, _sim_prop(), 60.0:60.0:300.0; seed = 42)
-    c = simulate(_sim_tracking(gs, sc), sc, _sim_prop(), 60.0:60.0:300.0; seed = 43)
-    @test [r.observed for r in a] == [r.observed for r in b]
-    @test [r.observed for r in a] != [r.observed for r in c]
+    a = simulate(_sim_tracking(gs, sc), _sim_prop(); span = (_sim_at(60), _sim_at(300)), dt = 60.0, seed = 42)
+    b = simulate(_sim_tracking(gs, sc), _sim_prop(); span = (_sim_at(60), _sim_at(300)), dt = 60.0, seed = 42)
+    c = simulate(_sim_tracking(gs, sc), _sim_prop(); span = (_sim_at(60), _sim_at(300)), dt = 60.0, seed = 43)
+    @test [r.value for r in a] == [r.value for r in b]
+    @test [r.value for r in a] != [r.value for r in c]
 end
 
 @testset "simulate — a station records only what it can see" begin
     # One revolution from one station: a cutoff of 5° leaves a single pass, and a cutoff no orbit
     # clears leaves nothing. Against the permissive fallback both would record every epoch.
     sc    = _sim_sc()
-    times = 60.0:60.0:5400.0
-    open_sky = simulate(_sim_tracking(_sim_station(), sc), sc, _sim_prop(), times)
-    masked   = simulate(_sim_tracking(_sim_station(min_elevation = 5.0), sc), sc, _sim_prop(), times)
-    closed   = simulate(_sim_tracking(_sim_station(min_elevation = 89.0), sc), sc, _sim_prop(), times)
+    times = (span = (_sim_at(60), _sim_at(5400)), dt = 60.0)
+    open_sky = simulate(_sim_tracking(_sim_station(), sc), _sim_prop(); times...)
+    masked   = simulate(_sim_tracking(_sim_station(min_elevation = 5.0), sc), _sim_prop(); times...)
+    closed   = simulate(_sim_tracking(_sim_station(min_elevation = 89.0), sc), _sim_prop(); times...)
 
-    @test length(open_sky) == 2 * length(times)
+    @test length(open_sky) == 2 * 90
     @test 0 < length(masked) < length(open_sky)
     @test isempty(closed)
 
     # What survives the cutoff is contiguous in time: a pass, not scattered epochs.
-    t_pass = sort!(unique([Float64(r.t_receive - _SIM_EPOCH) * 86400.0 for r in masked]))
+    t_pass = sort!(unique([Float64(r.epoch - _SIM_EPOCH) * 86400.0 for r in masked]))
     @test all(isapprox.(diff(t_pass), 60.0; atol = 1e-4))
 end
 
@@ -121,41 +138,66 @@ end
     # End to end, against the estimator: a batch fit of noiseless single-station data returns the
     # truth state, from a guess a kilometre and a metre per second away.
     gs    = _sim_station(min_elevation = 5.0)
-    truth = _sim_sc(; name = "Sat (truth)")
-    recs  = simulate(_sim_tracking(gs, truth), truth, _sim_prop(), 30.0:30.0:21600.0; noise = false)
+    truth = _sim_sc(; name = "Sat")
+    recs  = simulate(_sim_tracking(gs, truth), _sim_prop(); span = (_sim_at(30), _sim_at(21600)), dt = 30.0, noise = false)
     @test length(recs) > 50
 
     guess = _SIM_TRUTH .+ [1.0, -1.0, 0.5, 1e-3, -1e-3, 5e-4]
-    sat   = _sim_sc(guess; name = "Sat (estimate)")
+    sat   = _sim_sc(guess; name = "Sat")
     y0    = Vary(state, sat; guess = guess,
-                 covariance = Diagonal([1e2, 1e2, 1e2, 1e-2, 1e-2, 1e-2]))
+                 sigma = [10.0, 10.0, 10.0, 0.1, 0.1, 0.1])
     problem = ODProblem(spacecraft = sat, propagator = _sim_prop(),
                         measurements = _sim_tracking(gs, sat), solve_for = [y0])
 
-    result = solve!(problem, recs; method = Batch(n_iters = 10, tol = 1e-9))
-    @test maximum(abs, result.X_hat[1:3] .- _SIM_TRUTH[1:3]) < 1e-3     # a metre
-    @test maximum(abs, result.X_hat[4:6] .- _SIM_TRUTH[4:6]) < 1e-6     # a millimetre per second
+    result = solve!(problem, recs; method = Batch(iterations = 10, abs_tol = 1e-9))
+    @test result.converged
+    @test maximum(abs, result.estimate[1:3] .- _SIM_TRUTH[1:3]) < 1e-3     # a metre
+    @test maximum(abs, result.estimate[4:6] .- _SIM_TRUTH[4:6]) < 1e-6     # a millimetre per second
 
     # The ODProblem carries the same three arguments, so it can be simulated from directly.
-    from_problem = simulate(problem, 30.0:30.0:600.0; noise = false)
-    direct = simulate(problem.measurements, problem.spacecraft, problem.propagator,
-                      30.0:30.0:600.0; noise = false)
-    @test [r.observed for r in from_problem] == [r.observed for r in direct]
+    from_problem = simulate(problem; span = (_sim_at(30), _sim_at(600)), dt = 30.0, noise = false)
+    direct = simulate(problem.measurements, only(problem.propagators); span = (_sim_at(30), _sim_at(600)), dt = 30.0, noise = false)
+    @test [r.value for r in from_problem] == [r.value for r in direct]
+    # Each record names the participants of its path, in order.
+    @test all(r -> r.participants == ["DSS-14", "Sat", "DSS-14"], from_problem)
 end
 
 @testset "simulate — bad input is refused where it is found" begin
     gs, sc = _sim_station(), _sim_sc()
     specs  = _sim_tracking(gs, sc)
 
-    @test_throws ArgumentError simulate(AbstractMeasurement[], sc, _sim_prop(), [60.0])
-    @test_throws ArgumentError simulate(specs, sc, _sim_prop(), Float64[])
-    @test_throws ArgumentError simulate(specs, sc, _sim_prop(), [120.0, 60.0])
-    @test_throws ArgumentError simulate(specs, sc, _sim_prop(), [-60.0, 60.0])
+    @test_throws ArgumentError simulate(AbstractMeasurement[], _sim_prop(); at = [_sim_at(60)])
+    @test_throws ArgumentError simulate(specs, _sim_prop(); at = typeof(_SIM_EPOCH)[])
+    @test_throws ArgumentError simulate(specs, _sim_prop(); at = [_sim_at(120), _sim_at(60)])
+    @test_throws ArgumentError simulate(specs, _sim_prop(); at = [_sim_at(-60), _sim_at(60)])
+    @test_throws ArgumentError simulate(specs, _sim_prop(); span = (_sim_at(60), _sim_at(600)), dt = 0.0)
+    @test_throws ArgumentError simulate(specs, _sim_prop(); span = (_sim_at(600), _sim_at(60)), dt = 60.0)
 
     msg = try
-        simulate(specs, sc, _sim_prop(), [120.0, 60.0])
+        simulate(specs, _sim_prop(); at = [_sim_at(120), _sim_at(60)])
     catch e
         sprint(showerror, e)
     end
     @test occursin("ascend", msg)
+end
+
+@testset "simulate — a Sun-angle noise weights each record at its own Sun-Earth-probe angle" begin
+    # The angle at the Earth between the Sun and the spacecraft, from the trajectory and the
+    # ephemeris, and the sigma the estimator gives a record there.
+    gs, sc = _sim_station(), _sim_sc()
+    noise = SunAngleNoise([150.0 => 1e-3, 30.0 => 1e-1])
+    m = TwoWayRange(SignalPath(gs, sc, gs); noise)
+    problem = ODProblem(spacecraft = sc, propagator = _sim_prop(), measurements = AbstractMeasurement[m])
+    td = AstroProp.TrajectoryData(TrajectoryLayout(problem; varied = false), (_SIM_EPOCH, _sim_at(3600)); initial_time = _SIM_EPOCH)
+    for s in (0.0, 1200.0, 3000.0)
+        t = _sim_at(s)
+        r = state(td, sc, t)[1:3]                                             # geocentric, km
+        sun_dir = AstroUniverse.translate(earth, AstroUniverse.sun, t)
+        angle = acosd(dot(r, sun_dir) / (norm(r) * norm(sun_dir)))
+        @test AstroSolve._od_sun_angle(td.layout, m, t, r) ≈ angle atol = 1e-9
+        @test AstroSolve._od_sigma(td, m, t) ≈ AstroSolve.sigma(noise, angle) rtol = 1e-12
+    end
+    # A noise with no angle keeps its own sigma.
+    plain = TwoWayRange(SignalPath(gs, sc, gs); noise = MeasurementNoise(0.02))
+    @test AstroSolve._od_sigma(td, plain, _SIM_EPOCH) == 0.02
 end

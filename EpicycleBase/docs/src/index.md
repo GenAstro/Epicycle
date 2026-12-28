@@ -14,9 +14,9 @@ The EpicycleBase package provides the abstract types and shared contracts used a
 
 `AbstractFun` is the common type for function objects used by Epicycle models. `AlgebraicFun` identifies functions that do not define differential equations.
 
-## Calculated Quantities
+## Orbit State Representations
 
-`AbstractCalcVariable` is the common type for quantities calculated from model data. Its subtypes group orbital, celestial-body, and maneuver quantities as `AbstractOrbitVar`, `AbstractBodyVar`, and `AbstractManeuverVar`. `AbstractOrbitStateType` identifies orbital state representations within the orbital group.
+`AbstractOrbitStateType` identifies orbital state representations, such as Cartesian and Keplerian.
 
 ## Geometric Points
 

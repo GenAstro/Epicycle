@@ -35,7 +35,7 @@ using EpicycleGraphics
 sat = Spacecraft(
     state=KeplerianState(8000.0,0.15,pi/4,pi/2,0.0,pi/2),
     time=Time("2015-09-21T12:23:12", TAI(), ISOT()),
-    coord_sys=CoordinateSystem(earth, ICRFAxes()),
+    coord_sys=CoordinateSystem(earth, ICRF()),
     name = "sat",
 )
 

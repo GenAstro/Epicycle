@@ -8,6 +8,10 @@
 drag force reads from a spacecraft. `SphericalDrag` provides the isotropic model;
 other fidelity levels use additional concrete subtypes.
 
+A subtype with an estimable drag coefficient implements `drag_coefficient(g)` and
+`AstroModels.with_drag_coefficient(g, c)`, which returns a copy of `g` with coefficient
+`c`, so that [`drag_coefficient!`](@ref) and `Vary(drag_coefficient, sc)` apply to it.
+
 # Example
 ```jldoctest
 SphericalDrag(c_d = 2.2, drag_area = 4.0) isa AbstractDragGeometry
@@ -38,8 +42,14 @@ struct SphericalDrag{T<:Real} <: AbstractDragGeometry
     drag_area::T
 end
 
-SphericalDrag(; c_d::Real, drag_area::Real) =
-    SphericalDrag(promote(float(c_d), float(drag_area))...)
+# The coefficient is only required to be finite, since an estimator's iterate can pass through
+# values no spacecraft has.
+function SphericalDrag(; c_d::Real, drag_area::Real)
+    isfinite(c_d) || throw(ArgumentError("SphericalDrag: c_d must be finite; got $c_d"))
+    isfinite(drag_area) && drag_area > 0 || throw(ArgumentError(
+        "SphericalDrag: drag_area is an area in m² and must be finite and positive; got $drag_area"))
+    return SphericalDrag(promote(float(c_d), float(drag_area))...)
+end
 
 Base.show(io::IO, g::SphericalDrag) =
     print(io, "SphericalDrag(c_d = ", g.c_d, ", drag_area = ", g.drag_area, " m²)")

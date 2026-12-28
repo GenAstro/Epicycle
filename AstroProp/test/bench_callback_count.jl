@@ -1,23 +1,21 @@
 # Copyright (C) 2025 Gen Astro LLC
 # SPDX-License-Identifier: LicenseRef-GenAstro-SourceAvailable-1.0
 #
-# Instrumentation: count how many times MeanSMA is evaluated per accepted ODE step
-# during a propagate! with a MeanSMA StopAt callback.
+# Instrumentation: count how many times the mean semi-major axis is evaluated per accepted ODE
+# step during a propagate! that stops on it.
 #
-# Method: monkey-patch AstroCallbacks._evaluate(::MeanSMA, ::BrouwerMeanLongState) to
-# increment a Ref. This is the same one-liner AstroCallbacks defines in its own source;
-# we just interpose a counter. Runs one full propagation (no benchmarking wrapper) and
-# prints:
+# Method: stop on `counted_mean_sma`, which calls `mean_long_sma` and increments a Ref. Runs one
+# full propagation (no benchmarking wrapper) and prints:
 #   - wall time
 #   - final time (days)
 
 #   - accepted ODE steps
-#   - total MeanSMA evaluations
+#   - total mean SMA evaluations
 #   - calls per accepted step   <-- the number we care about
 #
 # Hypothesis: this ratio is ~28, based on the earlier ratio of alloc counts.
 # If confirmed, the fix is in the callback wiring (ContinuousCallback config or the
-# root-finding polling schedule), not in the MeanSMA calc itself.
+# root-finding polling schedule), not in the mean SMA quantity itself.
 #
 # Run manually:
 #   using Pkg; Pkg.activate("<environment>")
@@ -27,21 +25,14 @@ using AstroProp
 using SciMLBase: ContinuousCallback
 using AstroModels, AstroStates, AstroEpochs
 using AstroCallbacks
-using AstroCallbacks: MeanSMA
-using AstroStates: BrouwerMeanLongState
 using AstroUniverse: earth
 using OrdinaryDiffEqVerner: Vern9
 
 const MEAN_SMA_TARGET = 6768.0    # km
 const _MEANSMA_CALLS  = Ref(0)
 
-# Monkey-patch: same body as the original method, plus a counter bump.
-# Original (AstroCallbacks/src/orbitcalc_meansma.jl):
-#     _evaluate(::MeanSMA, bml::BrouwerMeanLongState) = bml.sma
-function AstroCallbacks._evaluate(::MeanSMA, bml::BrouwerMeanLongState)
-    _MEANSMA_CALLS[] += 1
-    return bml.sma
-end
+# The quantity the stop reads, with a counter bump.
+counted_mean_sma(sat) = (_MEANSMA_CALLS[] += 1; mean_long_sma(sat))
 
 
 function make_sat()
@@ -68,15 +59,15 @@ end
 println("Warmup pass (short prop, discards counter)...")
 sat = make_sat(); prop = make_prop()
 propagate!(prop, sat,
-    StopAt(sat, MeanSMA(), MEAN_SMA_TARGET; direction=-1),
+    StopAt(counted_mean_sma, sat; equals = MEAN_SMA_TARGET, direction=-1),
     StopAt(sat, PropDurationSeconds(), 3600.0))     # 1 hour, just to compile
 
 # ── Instrumented run ─────────────────────────────────────────────────────────
-println("\nInstrumented propagation to MeanSMA = $(MEAN_SMA_TARGET) km ...")
+println("\nInstrumented propagation to a mean SMA of $(MEAN_SMA_TARGET) km ...")
 sat = make_sat(); prop = make_prop()
 _MEANSMA_CALLS[] = 0
 t0  = time()
-sol = propagate!(prop, sat, StopAt(sat, MeanSMA(), MEAN_SMA_TARGET; direction=-1))
+sol = propagate!(prop, sat, StopAt(counted_mean_sma, sat; equals = MEAN_SMA_TARGET, direction=-1))
 elapsed_s = time() - t0
 
 nsteps          = length(sol.t)
@@ -91,7 +82,7 @@ println("═══════════════════════�
 println("  wall time                = ", round(elapsed_s;      digits=2), " s")
 println("  final time               = ", round(tf_days;        digits=3), " days")
 println("  ODE steps (accepted)     = ", nsteps)
-println("  MeanSMA evaluations      = ", ncalls)
+println("  mean SMA evaluations     = ", ncalls)
 println("  ── calls per accepted step = ", round(calls_per_step; digits=2))
 println("  wall time per step       = ", round(us_per_step;   digits=1), " μs")
 println("  wall time per calc call  = ", round(us_per_call;   digits=1), " μs")

@@ -32,6 +32,85 @@
 # side, so the step after a kink is given the size the controller had proposed before the cut. The acceleration is continuous at
 # a kink, so a state transition matrix needs no saltation.
 
+"""
+    force_breakpoints(force) -> Vector{Time}
+
+The epochs at which a force changes in a way an integration step must not straddle: the
+boundaries of a piecewise-constant empirical acceleration, for instance. A step ends at each of
+them. A force with none, which is every force unless it says otherwise, returns an empty vector.
+"""
+force_breakpoints(::OrbitODE) = Time[]
+
+# A step ends at each breakpoint, but ending there is not enough. A high-order step evaluates the
+# forces at its end point too, and on the breakpoint itself a piecewise force cannot tell from the
+# epoch which side it is on: an empirical constant looked up at its boundary gives the next
+# interval's, so the step that ends there takes part of the next interval's acceleration. The
+# state transition and parameter columns carry that error even when the constant is zero. So the
+# integration keeps, in the force context, an epoch inside the stretch it is in, moved on by a
+# callback after the step that lands on each breakpoint, and a force that declares breakpoints is
+# evaluated on the side of that stretch when the epoch is on one of them.
+const _PIECE_EDGE  = 1e-4    # s: an epoch this close to a breakpoint is on it
+const _PIECE_NUDGE = 1e-3    # s: and is evaluated this far inside the stretch
+
+_seconds_after(t0::Time, t::Time) = ((t.tt.jd1 - t0.tt.jd1) + (t.tt.jd2 - t0.tt.jd2)) * 86400.0
+
+# The same difference on the two epochs' own Julian dates, with no scale conversion. It is within
+# the offset between their scales of the exact one, and no two scales differ by 100 s.
+_raw_seconds_after(t0::Time, t::Time) = ((t.jd1 - t0.jd1) + (t.jd2 - t0.jd2)) * 86400.0
+const _SCALES_APART = 100.0  # s
+
+# The epoch `force` is evaluated at: `t`, unless `t` is on one of its breakpoints during a solve
+# that tracks the stretch, then just inside the stretch. This runs at every evaluation of the
+# forces, for every breakpoint, so a breakpoint plainly far from `t` is passed over before the
+# exact difference, whose scale conversions are the expensive part, is taken.
+function _piece_time(force, t, params)
+    params isa NamedTuple && haskey(params, :context) || return t
+    ctx = params.context
+    (ctx isa ForceContext && ctx.piece !== nothing && t isa Time) || return t
+    for b in force_breakpoints(force)
+        abs(_raw_seconds_after(b, t)) < _SCALES_APART || continue
+        d = _seconds_after(b, t)
+        abs(d) < _PIECE_EDGE || continue
+        return b + sign(_seconds_after(b, ctx.piece)) * _PIECE_NUDGE / 86400.0
+    end
+    return t
+end
+
+# The callback that keeps `ctx.piece` in the stretch being integrated, from τ_from to τ_to
+# (seconds from `start_epoch`), or `nothing` when no breakpoint falls inside; it sets the first
+# stretch now.
+function _piece_callback(forces, ctx::ForceContext, start_epoch::Time, τ_from, τ_to)
+    stops = _breakpoints_between(forces, start_epoch, τ_from, τ_to)
+    if isempty(stops)
+        ctx.piece = nothing
+        return nothing
+    end
+    τ_to < τ_from && reverse!(stops)
+    edges = [τ_from; stops; τ_to]
+    middle(k) = start_epoch + ((edges[k] + edges[k + 1]) / 2) / 86400.0
+    ctx.piece = middle(1)
+    on_stop(t) = findfirst(s -> abs(s - t) <= 1e-9 * max(1.0, abs(s)), stops)
+    function advance!(integrator)
+        k = on_stop(integrator.t)
+        ctx.piece = middle(k + 1)
+        u_modified!(integrator, false)
+        return nothing
+    end
+    return DiscreteCallback((u, t, integrator) -> on_stop(t) !== nothing, advance!; save_positions = (false, false))
+end
+
+# The breakpoints of every force of every force model, as seconds from `t0`, strictly between
+# τ_from and τ_to, for the ODE solver's `tstops`.
+function _breakpoints_between(forces, t0::Time, τ_from, τ_to)
+    lo, hi = minmax(τ_from, τ_to)
+    stops = Float64[]
+    for fm in (forces isa ForceModel ? (forces,) : forces), f in fm.forces, t in force_breakpoints(f)
+        τ = ((t.tt.jd1 - t0.tt.jd1) + (t.tt.jd2 - t0.tt.jd2)) * 86400.0
+        lo < τ < hi && push!(stops, τ)
+    end
+    return sort!(unique!(stops))
+end
+
 # How many kink functions a force has, and their values at position `r` with the Sun at `r_sun`
 # (both from the central body, km) written into `out` after index `i`; returns the last index
 # written. Forces without kinks have none.

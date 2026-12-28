@@ -4,128 +4,184 @@
 # Simulated tracking data.
 #
 # An estimator needs observations, and the observations a test, a study or a documentation page
-# needs are the ones a known trajectory would have produced. Everything the calculation takes was
-# already here — the measurement predictors, the noise draw, the visibility predicate and the
-# record type — and assembling them was left to the caller, who had to reach into the estimator's
-# internals to do it. `simulate` is that assembly, and its records are what the estimators and
-# `write_records` already read.
+# needs are the ones a known trajectory would have produced. `simulate` integrates the problem's
+# spacecraft through its events exactly as the estimator does, evaluates every measurement whose
+# participants can see each other at each requested epoch, and makes an observation of each with a
+# draw from its noise added. Its observations are what the estimators and `write_records` read.
+
 
 """
-    simulate(measurements, spacecraft, propagator, times; noise = true, seed = nothing)
-    simulate(problem::ODProblem, times; noise = true, seed = nothing)
+    simulate(measurements, propagator; span, dt, noise = true, seed = nothing)
+    simulate(measurements, propagator; at, noise = true, seed = nothing)
+    simulate(problem::ODProblem; span, dt | at, noise = true, seed = nothing)
 
 Tracking data a known trajectory would have produced.
 
-`spacecraft` carries the truth state and its epoch; it is propagated on a copy, so the caller's
-spacecraft is left where it was. At each requested epoch every measurement whose participants can
-see the spacecraft is evaluated, and the value is recorded with a draw from that measurement's
-noise added.
+`measurements` are the models to observe, a set from [`measurements`](@ref) or models built by
+hand, and the spacecraft on their paths carries the truth state at its epoch. `propagator` flies it.
+A problem is the general case: several spacecraft, each with its own propagator, and the events,
+the burns that truly happened. At each epoch every measurement whose participants can see each
+other is evaluated and observed with a draw from its noise added. The spacecraft are not moved.
 
 # Arguments
-- `measurements`: the measurements to take, each carrying its own `SignalPath` and noise, such as
-  `TwoWayRange(SignalPath(station, sat, station); noise = MeasurementNoise(0.015))`.
-- `spacecraft`: the truth spacecraft, whose epoch is the start of the arc.
-- `propagator`: the propagator flown between epochs.
-- `times`: when to observe, either seconds past the spacecraft's epoch or epochs, ascending.
-- `noise`: `false` records the computed value, with no draw added.
+- `span = (start, stop)` with `dt`: epochs from `start` every `dt` seconds, the last at or before
+  `stop`.
+- `at`: the epochs to observe, ascending, for a schedule that is not evenly spaced.
+- `noise`: `false` keeps the computed value, with no draw added.
 - `seed`: an integer seeds the draws, so a run repeats. Omitted, the global generator is used.
 
+Measurements taken at different rates, in scheduled passes or at given epochs are separate calls,
+whose records are joined: `[doppler; range]`.
+
 # Notes
-A measurement is skipped, rather than recorded, when any participant reports the spacecraft out of
-sight: a `GroundStation` applies its `min_elevation` cutoff, and a participant type that says
-nothing about visibility sees everything. A pass therefore yields fewer records than epochs asked
-for, and an arc that is never in view yields none.
+A measurement is skipped, rather than observed, when a leg of its path is out of sight: a
+`GroundStation` applies its `min_elevation` cutoff to the spacecraft it sees, a spacecraft about
+another body than the station's is hidden when the line to it passes inside that body, and a leg
+between two spacecraft is blocked when the straight line between them passes inside the central
+body. A pass
+therefore yields fewer observations than epochs asked for, and an arc that is never in view yields none.
 
-An epoch is recorded as the propagation stopped on it, in the spacecraft's own time scale. It
-carries a Julian date where a record read from a tracking data file carries a calendar string; the
-two mix freely, because an estimator works in elapsed time from its own epoch.
+An observation takes every detail from its measurement: the names of its whole path, an epoch at
+reception, and the measurement's own settings, such as a Doppler's count interval. Epochs are in
+the first spacecraft's time scale.
 
-Truth and estimate stay separate. Simulate from the truth spacecraft, then estimate with another
-one built from the guess; handing the same spacecraft to both fits data to itself.
+Truth and estimate stay separate. Simulate from the truth, then fit with a set built from the
+records and another spacecraft, `Spacecraft(truth; state = ...)`; fitting with the truth's own
+models fits data to itself.
 
 # Returns
-A `Vector{ObservationRecord}` in time order, each carrying its measurement type, epoch, observed
-value and the first participant's name. Pass it to [`solve!`](@ref) with `Batch` or `Sequential`,
-or to [`write_records`](@ref) to write a tracking data file.
+A vector of observations, of the type each measurement computes, in time order. Pass it to
+[`measurements`](@ref) to fit it, or to [`write_records`](@ref) to write a tracking data file.
 
-Throws `ArgumentError` when no measurement is given, when `times` is not ascending, or when a
-measurement has no tracking-data type to record it under.
+Throws `ArgumentError` when there is no measurement, when neither or both of `span` and `at` are
+given, when `dt` is not positive or `stop` is before `start`, when `at` is empty or not ascending,
+when the first epoch is before the spacecraft's, when the measurements' paths hold more than one
+spacecraft for one propagator, or when a measurement cannot make an observation from its own
+settings, as the DSN's kinds cannot.
 
 # Example
 ```julia
-using Epicycle
-
-station = GroundStation(name = "DSS-14", body = earth, latitude = 35.4267,
-                        longitude = -116.89, altitude = 1.0, min_elevation = 5.0)
-
-truth = Spacecraft(state = CartesianState([6878.137, 0.0, 0.0, 0.0, 4.71754, 5.99820]),
-                   time  = Time("2020-03-01T00:00:00.000", TT(), ISOT()),
-                   coord_sys = CoordinateSystem(earth, ICRF()), name = "Sat")
-
-prop = OrbitPropagator(ForceModel(PointMassGravity(earth, ())),
-                       IntegratorConfig(DP8(); dt = 60.0, reltol = 1e-12, abstol = 1e-12))
-
-measurements = [TwoWayRange(SignalPath(station, truth, station);
-                            noise = MeasurementNoise(0.015)),
-                TwoWayDoppler(SignalPath(station, truth, station);
-                              noise = MeasurementNoise(2.0e-5))]
-
-# One orbit at a one-minute cadence, the passes Goldstone can see.
-records = simulate(measurements, truth, prop, 60.0:60.0:5400.0; seed = 42)
+simulated = measurements([TwoWayRange, TwoWayDoppler], truth, stations)
+simulated[TwoWayRange].sigma = 0.005                  # km
+simulated[TwoWayDoppler].sigma = 1e-6                 # km/s
+records = simulate(simulated, propagator; span = (epoch, epoch + 2), dt = 10.0, seed = 1)   # s
 ```
 """
-function simulate(measurements::AbstractVector, sc::Spacecraft, prop::OrbitPropagator,
-                  times::AbstractVector; noise::Bool = true, seed = nothing)
-    isempty(measurements) && throw(ArgumentError(
-        "simulate: at least one measurement is required; got none."))
-    isempty(times) && throw(ArgumentError(
-        "simulate: at least one observation epoch is required; got none."))
-
-    truth   = deepcopy(sc)
-    offsets = _simulate_offsets(times, AstroProp._start_epoch(prop.forces, truth))
-    rng     = seed === nothing ? Random.default_rng() : Random.Xoshiro(seed)
-
-    records = ObservationRecord[]
-    flown   = 0.0
-    for dt in offsets
-        dt > flown && propagate!(prop, truth, StopAt(truth, PropDurationSeconds(), dt - flown))
-        flown = dt
-        t = truth.time
-        y = to_posvel(truth)
-        r = @view y[1:3]
-        for m in measurements
-            all(p -> is_visible(p, r, t), m.path.participants) || continue
-            value = BatchLeastSquares._predict(m, y, truth.time, truth)
-            noise && (value += draw(m.noise, rng))
-            push!(records, ObservationRecord(_record_type(m), t, value, m.path.names[1]))
-        end
-    end
-    return records
+function simulate(measurements::AbstractVector, propagator::OrbitPropagator; kwargs...)
+    craft = unique(p for m in measurements for p in m.path.participants if p isa Spacecraft)
+    isempty(measurements) && throw(ArgumentError("simulate: at least one measurement is required; got none."))
+    length(craft) == 1 || throw(ArgumentError(
+        "simulate: the measurements' paths hold $(length(craft)) spacecraft, " * join(_od_name.(craft), ", ") *
+        ", and one propagator flies one; give an ODProblem(propagators = [sc => propagator, ...]) instead"))
+    return simulate(ODProblem(spacecraft = only(craft), propagator = propagator, measurements = collect(measurements)); kwargs...)
 end
 
-simulate(problem::ODProblem, times::AbstractVector; kwargs...) =
-    simulate(problem.measurements, problem.spacecraft, problem.propagator, times; kwargs...)
+function simulate(problem::ODProblem; span = nothing, dt = nothing, at = nothing, kwargs...)
+    epoch = first(problem.spacecraft).time
+    (span === nothing) == (at === nothing) && throw(ArgumentError(
+        "simulate: give span = (start, stop) with dt, or at = [epochs]; got " *
+        (span === nothing ? "neither" : "both")))
+    if at !== nothing
+        dt === nothing || throw(ArgumentError("simulate: dt goes with span; at gives the epochs themselves"))
+        isempty(at) && throw(ArgumentError("simulate: at least one observation epoch is required; got none."))
+        return _simulate(problem, _ascending([_seconds_between(epoch, t) for t in at]); kwargs...)
+    end
+    dt === nothing && throw(ArgumentError("simulate: span needs dt, the spacing of the epochs in seconds"))
+    dt > 0 || throw(ArgumentError("simulate: dt must be a positive number of seconds; got $(dt)."))
+    start, stop = span
+    seconds = _seconds_between(start, stop)
+    seconds >= 0 || throw(ArgumentError(
+        "simulate: stop is $(-seconds) s before start; the epochs run forward from start."))
+    # Each epoch is start plus a whole number of steps, so rounding does not build up along a long
+    # arc. The last is the one at or before stop, within a nanosecond.
+    n = floor(Int, (seconds + 1e-9) / dt)
+    s0 = _seconds_between(epoch, start)
+    return _simulate(problem, _ascending([s0 + k * dt for k in 0:n]); kwargs...)
+end
 
-# Seconds past the epoch on the propagator's clock, whichever way the caller asked, and whatever
-# scale the times are in. A `Time` difference is in days.
-_simulate_offsets(times::AbstractVector{<:Real}, ::AstroEpochs.Time) =
-    _ascending(collect(float.(times)))
-_simulate_offsets(times::AbstractVector{<:AstroEpochs.Time}, epoch::AstroEpochs.Time) =
-    _ascending([Float64(AstroEpochs.Time(t, epoch.scale) - epoch) * 86400.0 for t in times])
+# The observations at `offsets`, seconds past the spacecraft's epoch.
+function _simulate(problem::ODProblem, offsets::Vector{Float64}; noise::Bool = true, seed = nothing)
+    isempty(problem.measurements) && throw(ArgumentError(
+        "simulate: at least one measurement is required; got none."))
+    epoch = first(problem.spacecraft).time
+    rng = seed === nothing ? Random.default_rng() : Random.Xoshiro(seed)
+
+    layout = TrajectoryLayout(problem; varied = false)
+    # The arc, plus what the rows read before the first epoch and after the last.
+    first_t, last_t = _simulate_epoch(epoch, offsets[1]), _simulate_epoch(epoch, offsets[end])
+    before = maximum(window(_od_signal(problem, m), m, observation(m, first_t))[1] for m in problem.measurements) + _OD_SPAN_MARGIN
+    after  = maximum(window(_od_signal(problem, m), m, observation(m, last_t))[2] for m in problem.measurements) + _OD_SPAN_MARGIN
+    start = _od_order(first_t) - before / 86400.0 < _od_order(epoch) ? first_t + (-before / 86400.0) : epoch
+    td = TrajectoryData(layout, (start, last_t + after / 86400.0); initial_time = epoch)
+    observations = AbstractObservation[]
+    for dt in offsets
+        t = _simulate_epoch(epoch, dt)
+        for m in problem.measurements
+            state_of, offset = path_states(m.path, t, td)
+            _simulate_visible(m.path.participants, state_of, offset, t, layout) || continue
+            obs = observation(m, t)
+            value = _od_observe(td, m, obs, _od_signal(problem, m))[1]
+            noise && (value += m.noise isa SunAngleNoise ?
+                      draw(m.noise, rng, _od_sun_angle(layout, m, t, posvel(td, first(p for p in m.path.participants if p isa Spacecraft), t))) :
+                      draw(m.noise, rng))
+            push!(observations, _od_with(obs, :value, value))
+        end
+    end
+    return observations
+end
+
+# Every leg of the path is in sight: a station sees the spacecraft above its cutoff, and two
+# spacecraft see each other past the central body. `posvel` gives every participant about one
+# origin and `offset(body)` a body's position from it, so each check is made about its own body.
+function _simulate_visible(participants, posvel, offset, t, layout)
+    for k in 1:length(participants) - 1
+        a, b = participants[k], participants[k + 1]
+        if a isa GroundStation || b isa GroundStation
+            gs, other = a isa GroundStation ? (a, b) : (b, a)
+            other isa GroundStation && continue
+            is_visible(gs, posvel(other)[1:3] - offset(gs.body), t) || return false
+            # A spacecraft about another body, a lunar orbiter seen from the Earth, is hidden behind it.
+            body = other isa Spacecraft ? _simulate_center(layout, other) : nothing
+            if body !== nothing && body !== gs.body
+                o = offset(body)
+                _clear_of_body(posvel(gs)[1:3] - o, posvel(other)[1:3] - o, body) || return false
+            end
+        elseif a isa Spacecraft && b isa Spacecraft
+            body = _simulate_center(layout, a)
+            o = body === nothing ? zeros(3) : offset(body)
+            _clear_of_body(posvel(a)[1:3] - o, posvel(b)[1:3] - o, body) || return false
+        else
+            is_visible(a, posvel(b)[1:3], t) && is_visible(b, posvel(a)[1:3], t) || return false
+        end
+    end
+    return true
+end
+
+_simulate_center(layout, sc) = layout.propagators[findfirst(s -> s === sc, layout.spacecraft)].forces.center
+
+# Whether the segment from p to q stays outside the body's equatorial radius. With no central
+# body, nothing is in the way.
+function _clear_of_body(p, q, body)
+    body === nothing && return true
+    d = q - p
+    s = clamp(-dot(p, d) / dot(d, d), 0.0, 1.0)
+    return norm(p + s * d) > body.equatorial_radius
+end
+
+# The epoch `seconds` after `epoch`, measured as `_seconds_between` measures them and in `epoch`'s
+# scale. Adding directly would count them in that scale, which in UTC is not elapsed time.
+_simulate_epoch(epoch, seconds) = AstroEpochs.Time(epoch.tt + seconds / 86400.0, epoch.scale)
+
+# Seconds from `a` to `b`, differencing the two parts of each date separately so the result keeps
+# the precision of the epochs rather than of one Julian date.
+_seconds_between(a::AstroEpochs.Time, b::AstroEpochs.Time) =
+    ((b.tt.jd1 - a.tt.jd1) + (b.tt.jd2 - a.tt.jd2)) * 86400.0
 
 function _ascending(offsets::Vector{Float64})
     issorted(offsets) || throw(ArgumentError(
-        "simulate: observation epochs must ascend; they are propagated through in the order given."))
+        "simulate: observation epochs must ascend; they are recorded in the order given."))
     offsets[1] >= 0.0 || throw(ArgumentError(
         "simulate: observation epochs start $(-offsets[1]) s before the spacecraft's epoch; " *
         "the arc is flown forward from it."))
     return offsets
 end
-
-# The tracking-data type each measurement is recorded under. `read_records` maps these back the
-# other way, in BatchLeastSquares.
-_record_type(::TwoWayRange)   = :RANGE
-_record_type(::TwoWayDoppler) = :DOPPLER
-_record_type(m::AbstractMeasurement) = throw(ArgumentError(
-    "simulate: $(nameof(typeof(m))) has no tracking-data type to record it under; " *
-    "two-way range and two-way Doppler have."))
