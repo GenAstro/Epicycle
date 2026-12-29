@@ -182,8 +182,9 @@ The interpolated state at `t`, with its coordinate system and epoch.
   after the event, or `:before`, the state before it.
 
 # Notes
-- The segment that covers `t` is interpolated with its declared method, Lagrange degree 7 when
-  none is declared, and never with points from another segment.
+- The segment that covers `t` is interpolated with its declared method, and never with points
+  from another segment. When none is declared that is Lagrange degree 7, or on a segment of fewer
+  than eight points, Hermite of degree 7, or less where there are fewer than four.
 - Where segments overlap, the history's `overlap` setting chooses: `:error` (default), `:newest`,
   `:oldest`, or segment numbers and file names in order of preference.
 - A segment from a backward propagation, its epochs in descending order, is evaluated like any
@@ -324,7 +325,9 @@ function _interpolate_segment(s::HistorySegment, t::Time)
     N = length(times)
     xt = clamp(_seconds(t0, t), 0.0, _seconds(t0, last(times)))   # within _EDGE of an end: that end
     m = get(s.metadata, "interpolation", nothing)
-    m === nothing && (m = Lagrange(min(7, N - 1)))
+    # With too few points for Lagrange degree 7, positions alone say little between them: 15 km off
+    # in the middle of two points 120 s apart in low orbit. The velocities bring that to meters.
+    m === nothing && (m = N < 8 ? Hermite(min(7, 2N - 1)) : Lagrange(7))
     N >= required_points(m) || (m = m isa Hermite ? Hermite(2N - 1) : Lagrange(N - 1))
     # Positions only (an STK EphemerisTimePos file): Lagrange through the positions, the velocity
     # from the polynomial's derivative.
