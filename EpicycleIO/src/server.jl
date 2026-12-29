@@ -63,6 +63,47 @@ end
 
 const FILE_SERVER = joinpath(@__DIR__, "file_server.jl")
 
+"""
+    server_log() -> String
+
+The file the dashboard server writes its errors to, rewritten each time it starts. It is kept
+apart from the directory the dashboard is served from.
+"""
+server_log() = joinpath(@get_scratch!("epicycle_io_logs"), "dashboard_server.log")
+
+# Run `spawn` with our standard output and error kept from the child. On Windows, a redirected
+# stdout or stderr (a pipe, under output capture) is an inheritable handle, and a child inherits
+# it even when its own output goes elsewhere, holding the pipe open for as long as it runs.
+# Elsewhere descriptors are closed on exec, and nothing needs doing.
+function _without_inherited_output(spawn)
+    Sys.iswindows() || return spawn()
+    handles = [ccall(:_get_osfhandle, Ptr{Cvoid}, (Cint,), fd) for fd in (1, 2)]
+    handles = filter(h -> h != Ptr{Cvoid}(-1) && h != Ptr{Cvoid}(-2), handles)
+    inherit(h, on) = ccall((:SetHandleInformation, "kernel32"), stdcall, Cint,
+                           (Ptr{Cvoid}, UInt32, UInt32), h, 0x1, on ? 0x1 : 0x0)
+    was = [begin
+        flags = Ref{UInt32}(0)
+        ok = ccall((:GetHandleInformation, "kernel32"), stdcall, Cint, (Ptr{Cvoid}, Ref{UInt32}), h, flags)
+        ok != 0 && (flags[] & 0x1) != 0
+    end for h in handles]
+    foreach((h, w) -> w && inherit(h, false), handles, was)
+    try
+        return spawn()
+    finally
+        foreach((h, w) -> w && inherit(h, true), handles, was)
+    end
+end
+
+# The log's contents for an error message, or nothing when it is empty or unreadable.
+function _server_log_text(log::AbstractString)
+    text = try
+        strip(read(log, String))
+    catch
+        ""
+    end
+    return isempty(text) ? "" : "\nIts log, $log:\n" * text
+end
+
 """Start the server if it is not already up, and return its handle."""
 function ensure_server()
     h = _SERVER[]
@@ -81,11 +122,18 @@ function ensure_server()
 
     # The server needs only Sockets, so it starts in under a second. Its standard input is ours:
     # when this session exits, the pipe closes and the server goes with it.
+    # Its errors go to a log file of its own, not to our stderr. A caller capturing output, as
+    # Documenter does around every example, reads its stderr pipe to the end, and a server holding
+    # that pipe would keep the end from ever coming.
+    log = server_log()
     cmd = `$(Base.julia_cmd()) --startup-file=no --history-file=no $FILE_SERVER $dir`
-    process = open(pipeline(cmd; stderr = stderr); read = true, write = true)
+    process = _without_inherited_output() do
+        open(pipeline(cmd; stderr = log); read = true, write = true)
+    end
     line = readline(process)
     port = tryparse(Int, strip(line))
-    port === nothing && error("EpicycleIO: the dashboard server did not start; it said: ", repr(line))
+    port === nothing && error("EpicycleIO: the dashboard server did not start; it said: ", repr(line),
+                              _server_log_text(log))
     h = ServerHandle(port, process)
     _SERVER[] = h
     # A restart after close_dashboard: the panels this session holds were swept with the files

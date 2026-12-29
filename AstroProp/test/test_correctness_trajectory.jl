@@ -47,6 +47,34 @@ _tj_rel(a, b) = norm(a - b) / norm(b)
 _tj_e(n, j, h) = (v = zeros(n); v[j] = h; v)
 _tj_step(j) = j <= 3 ? 1e-3 : 1e-6
 
+# Newer OrdinaryDiffEq holds a Verner method's `lazy` as Val{true}() where older versions hold a
+# Bool. CI resolves the newer form and a local environment may hold the older one, so both are
+# tested here: the installed methods as they are, and a stand-in built the newer way.
+Base.@kwdef struct _ValLazyMethod{T, L}
+    thread::T = :serial
+    lazy::L = Val{true}()
+end
+
+@testset "the interpolant is made eager whichever form `lazy` takes" begin
+    V = AstroProp.OrdinaryDiffEqVerner
+    for M in (V.Vern6, V.Vern7, V.Vern8, V.Vern9)
+        lazy = M()
+        eager = AstroProp._eager(lazy)
+        @test typeof(eager).name.wrapper === M
+        @test !AstroProp._is_lazy(eager.lazy)
+        @test typeof(eager.lazy) == (lazy.lazy isa Val ? Val{false} : Bool)
+        @test all(getfield(eager, f) == getfield(lazy, f) for f in fieldnames(typeof(lazy)) if f !== :lazy)
+        @test AstroProp._eager(eager) === eager          # already eager: returned as it is
+    end
+    @test AstroProp._eager(Tsit5()) === Tsit5()            # no lazy option: returned as it is
+
+    newer = _ValLazyMethod(thread = :threaded)
+    eager = AstroProp._eager(newer)
+    @test eager.lazy === Val(false) && eager.thread === :threaded
+    @test AstroProp._eager(eager) === eager
+    @test_throws "neither a Bool nor a Val" AstroProp._eager(_ValLazyMethod(lazy = :yes))
+end
+
 @testset "one spacecraft agrees with OrbitODEProblem" begin
     sc = _tj_leo()
     td = TrajectoryData(TrajectoryLayout(sc => _tj_leo_prop(); varied = [ModelVariable(sc, PosVel())]), _tj_at(2700.0))
