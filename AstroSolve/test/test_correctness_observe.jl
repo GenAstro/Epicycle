@@ -7,7 +7,7 @@
 using Test
 using StaticArrays: SVector
 using AstroStates, AstroEpochs, AstroFrames, AstroUniverse, AstroModels, AstroSolve
-const ModelVariable = AstroSolve.ModelVariable
+using EpicycleBase: ModelVariable    # the binding the other test files import, so all of them load in one session
 
 const _OB_T0 = Time("2026-10-21T00:00:00", TAI(), ISOT())
 _ob_t(s) = _OB_T0 + s / 86400.0
