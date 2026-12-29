@@ -14,6 +14,9 @@ jobs:
   ci-pipeline:
     name: CI Pipeline - All Phases
     runs-on: ubuntu-latest
+    # A normal run takes about 40 minutes. A hung one would otherwise run to GitHub's six-hour
+    # limit, and the gh-pages-deploy group above makes every later run wait behind it.
+    timeout-minutes: 90
     permissions:
       contents: write
       pages: write

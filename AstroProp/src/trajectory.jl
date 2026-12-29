@@ -649,16 +649,23 @@ end
 # extra stages the first time it is queried inside a step, by calling the right-hand side again
 # then, with whatever forces and spacecraft parameters exist at that moment. Off, they are computed
 # during the solve, and the interpolant never calls back: the TrajectoryData is fixed once built.
-# A method with no lazy option (Tsit5) has no extra stages. The Verner methods take `lazy` as
-# their last positional field, so the method is rebuilt with the others as they are.
+# A method with no lazy option (Tsit5) has no extra stages. OrdinaryDiffEq holds `lazy` as a Bool
+# in older versions and as `Val{true}()` or `Val{false}()` in newer ones, so the method is rebuilt
+# through its keyword constructor, which both have, with the other fields as they are and `lazy`
+# off in the form it came in.
 function _eager(alg)
     hasfield(typeof(alg), :lazy) || return alg
-    alg.lazy || return alg
+    _is_lazy(alg.lazy) || return alg
     T = typeof(alg)
-    names = fieldnames(T)
-    last(names) === :lazy || return alg
-    return T.name.wrapper((getfield(alg, f) for f in names[1:end - 1])..., false)
+    others = (f => getfield(alg, f) for f in fieldnames(T) if f !== :lazy)
+    return T.name.wrapper(; others..., lazy = alg.lazy isa Val ? Val(false) : false)
 end
+
+_is_lazy(lazy::Bool) = lazy
+_is_lazy(::Val{on}) where {on} = on::Bool
+_is_lazy(lazy) = throw(ArgumentError(
+    "AstroProp: cannot tell whether this integrator's interpolation is lazy; its `lazy` is " *
+    "$(repr(lazy)), neither a Bool nor a Val. TrajectoryData needs it off."))
 
 # Integrate from where the run is to the epoch t_to, forward or backward, and keep the segment. A step ends
 # at every breakpoint a force declares inside the span, so no step straddles a change in a force.

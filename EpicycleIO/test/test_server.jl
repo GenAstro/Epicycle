@@ -242,3 +242,35 @@ end
 IO_.close_dashboard()
 
 end # testset
+
+# Documenter runs each example block with stderr redirected into a pipe, and reads that pipe to
+# its end. A server that inherits the pipe keeps it open, so the read never ends: CI sat in a
+# docs build for hours. The server must leave the caller's stderr alone. The time limit is the
+# test's own, so a regression fails here instead of hanging the run.
+@testset "starting the server inside captured output does not hold the capture open" begin
+    IO_.close_dashboard()
+    pipe = Pipe()
+    Base.link_pipe!(pipe; reader_supports_async = true, writer_supports_async = true)
+    captured = @async read(pipe, String)
+    redirect_stderr(pipe.in) do
+        IO_.ensure_server()
+    end
+    close(pipe.in)
+    @test timedwait(() -> istaskdone(captured), 20.0) === :ok
+    IO_.close_dashboard()             # the server exits, so a held pipe ends and the task too
+    @test timedwait(() -> istaskdone(captured), 10.0) === :ok
+end
+
+@testset "the server's errors go to its own log, and a failed start quotes it" begin
+    IO_.ensure_server()
+    @test isfile(IO_.server_log())
+    @test dirname(IO_.server_log()) != IO_.assets_dir()      # not served to the browser
+    IO_.close_dashboard()
+    log = tempname()
+    write(log, "ERROR: LoadError: something the server said\n")
+    @test occursin("something the server said", IO_._server_log_text(log))
+    @test occursin(log, IO_._server_log_text(log))
+    write(log, "")
+    @test IO_._server_log_text(log) == ""
+    @test IO_._server_log_text(tempname()) == ""              # no log at all
+end
