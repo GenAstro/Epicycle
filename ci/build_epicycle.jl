@@ -104,7 +104,7 @@ try
     run(test_cmd)
     println("✅ All tests completed successfully!")
 catch e
-    tests_failed = true
+    global tests_failed = true      # without `global` this makes a new local, and a failure reads as a pass
     println("❌ Tests failed: $e")
     println("   (continuing so coverage is still generated and uploaded)")
 end
