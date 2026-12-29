@@ -30,7 +30,7 @@ epoch   = Time(&quot;2020-03-01T00:00:00.000&quot;, TT(), ISOT())
 y_truth = [6878.137, 0.0, 0.0, 0.0, 4.71754, 5.99820]
 truth = Spacecraft(state = CartesianState(copy(y_truth)),
                    time = epoch,
-                   name = &quot;Sat (truth)&quot;)</code></pre><h2 id="Simulate-the-tracking-data"><a class="docs-heading-anchor" href="#Simulate-the-tracking-data">Simulate the tracking data</a><a id="Simulate-the-tracking-data-1"></a><a class="docs-heading-anchor-permalink" href="#Simulate-the-tracking-data" title="Permalink"></a></h2><p>Simulate noisy two-way range and Doppler measurements from both stations.</p><pre><code class="language-julia hljs"># Set the measurement noise to 15 m for range and 2 cm/s for Doppler
+                   name = &quot;Sat&quot;)</code></pre><h2 id="Simulate-the-tracking-data"><a class="docs-heading-anchor" href="#Simulate-the-tracking-data">Simulate the tracking data</a><a id="Simulate-the-tracking-data-1"></a><a class="docs-heading-anchor-permalink" href="#Simulate-the-tracking-data" title="Permalink"></a></h2><p>Simulate noisy two-way range and Doppler measurements from both stations.</p><pre><code class="language-julia hljs"># Set the measurement noise to 15 m for range and 2 cm/s for Doppler
 range_data(sc) = [TwoWayRange(SignalPath(gs, sc, gs);
                               noise = MeasurementNoise(15.0e-3)) for gs in stations]
 
@@ -39,44 +39,38 @@ doppler_data(sc) = [TwoWayDoppler(SignalPath(gs, sc, gs);
 
 tracking(sc) = AbstractMeasurement[range_data(sc); doppler_data(sc)]
 
-# Simulate six hours of tracking data
-# TODO - interface cleanup
-records = simulate(tracking(truth), truth, propagator(), 30.0:30.0:21600.0; seed = 42)</code></pre><h2 id="Build-the-estimation-problem"><a class="docs-heading-anchor" href="#Build-the-estimation-problem">Build the estimation problem</a><a id="Build-the-estimation-problem-1"></a><a class="docs-heading-anchor-permalink" href="#Build-the-estimation-problem" title="Permalink"></a></h2><p>Perturb the truth state and assign its a priori covariance and process noise.</p><pre><code class="language-julia hljs"># Form the a priori estimate with position and velocity errors
+# Simulate a measurement every 30 seconds for six hours
+stop = Time(&quot;2020-03-01T06:00:00.000&quot;, TT(), ISOT())
+observations = simulate(tracking(truth), propagator(); span = (epoch, stop), dt = 30.0, seed = 42)</code></pre><h2 id="Build-the-estimation-problem"><a class="docs-heading-anchor" href="#Build-the-estimation-problem">Build the estimation problem</a><a id="Build-the-estimation-problem-1"></a><a class="docs-heading-anchor-permalink" href="#Build-the-estimation-problem" title="Permalink"></a></h2><p>Perturb the truth state and assign its a priori covariance and process noise.</p><pre><code class="language-julia hljs"># Form the a priori estimate with position and velocity errors
 guess = y_truth .+ [1.0, -1.0, 0.5, 1e-3, -1e-3, 5e-4]
 sat   = Spacecraft(state = CartesianState(copy(guess)),
                    time = epoch,
-                   name = &quot;Sat (estimate)&quot;)
+                   name = &quot;Sat&quot;)
 
 # Vary the spacecraft state with its covariance and process noise
 y0 = Vary(state, sat;
           guess = guess,
-          covariance = [1e2, 1e2, 1e2, 1e-2, 1e-2, 1e-2],
+          sigma = [10.0, 10.0, 10.0, 0.1, 0.1, 0.1],
           process_noise = DiagonalSNC([0.0, 0.0, 0.0, 1e-12, 1e-12, 1e-12]))
 
 # Build the estimation problem
 problem = ODProblem(spacecraft = sat,
                     propagator = propagator(),
                     measurements = tracking(sat),
-                    solve_for = [y0])</code></pre><h2 id="Open-the-filter"><a class="docs-heading-anchor" href="#Open-the-filter">Open the filter</a><a id="Open-the-filter-1"></a><a class="docs-heading-anchor-permalink" href="#Open-the-filter" title="Permalink"></a></h2><p><code>build_od_closures</code> returns the pieces <code>solve!</code> would have used: the dynamics, the measurement model, the observation times and data, and the measurement covariance for each observation.</p><p>The filter starts at the spacecraft epoch rather than at the first observation, because observation times are seconds from that epoch and the a priori state belongs to it. Starting at the first observation hands the filter a state that is already hours out of date, and the covariance converges anyway, so the residuals are what show it and the sigma is not.</p><pre><code class="language-julia hljs"># Extract the dynamics, measurements, times, data, and measurement covariances
-dyn, meas, obs_times, obs_data, R_per_obs = build_od_closures(records, problem)
-
-# Initialize the filter at the spacecraft epoch
-ekf = init_ekf([y0], dyn, meas;
-               model = problem,
-               R = R_per_obs[1],
-               t0 = 0.0)</code></pre><h2 id="Step-through-the-observations"><a class="docs-heading-anchor" href="#Step-through-the-observations">Step through the observations</a><a id="Step-through-the-observations-1"></a><a class="docs-heading-anchor-permalink" href="#Step-through-the-observations" title="Permalink"></a></h2><p>Each pass propagates to the observation time, then updates on the observation. The estimate, its covariance and the residual that just arrived are all readable inside the loop.</p><pre><code class="language-julia hljs"># Process each observation and record the postfit residual and position sigma
-n_obs = length(obs_times)
+                    solve_for = [y0])</code></pre><h2 id="Open-the-filter"><a class="docs-heading-anchor" href="#Open-the-filter">Open the filter</a><a id="Open-the-filter-1"></a><a class="docs-heading-anchor-permalink" href="#Open-the-filter" title="Permalink"></a></h2><p><code>FilterState</code> is the filter <code>solve!</code> runs with <code>EKF</code>, opened for stepping. It starts at the spacecraft epoch from the a priori state and the covariance on the <code>Vary</code>, because that is the epoch the prior belongs to. Starting at the first observation would hand the filter a state that is already out of date, and the covariance converges anyway, so the residuals are what show it and the sigma is not.</p><pre><code class="language-julia hljs"># Open the filter at the spacecraft epoch
+kf = FilterState(problem)</code></pre><h2 id="Step-through-the-observations"><a class="docs-heading-anchor" href="#Step-through-the-observations">Step through the observations</a><a id="Step-through-the-observations-1"></a><a class="docs-heading-anchor-permalink" href="#Step-through-the-observations" title="Permalink"></a></h2><p>Each step propagates to the observation&#39;s time, then updates on it. The estimate, its covariance and the residual that just arrived are all readable inside the loop. The observations go in time order, which a tracking file does not promise, so sort them first.</p><pre><code class="language-julia hljs"># Process each observation and keep its postfit residual and the position sigma after it
+observations = sort(observations; by = r -&gt; r.epoch - epoch)
+n_obs = length(observations)
 postfit = Vector{Float64}(undef, n_obs)
 sigma_position = Vector{Float64}(undef, n_obs)
 
 for k in 1:n_obs
-    time_update!(ekf, obs_times[k])
-    info = measurement_update!(ekf, obs_data[k]; R = R_per_obs[k])
+    info = step!(kf, observations[k])
 
-    postfit[k] = info.postfit[1]
-    sigma_position[k] = sqrt(diag(current_covariance(ekf))[1])
+    postfit[k] = info.postfit
+    sigma_position[k] = kf.sigma[1]
 end</code></pre><h2 id="Report-the-residuals"><a class="docs-heading-anchor" href="#Report-the-residuals">Report the residuals</a><a id="Report-the-residuals-1"></a><a class="docs-heading-anchor-permalink" href="#Report-the-residuals" title="Permalink"></a></h2><pre><code class="language-julia hljs"># Separate the range and Doppler residuals
-is_range = [r.measurement_type === :RANGE for r in records]
+is_range = [r isa TwoWayRangeObservation for r in observations]
 range_post = postfit[is_range]
 doppler_post = postfit[.!is_range]
 
@@ -84,13 +78,13 @@ doppler_post = postfit[.!is_range]
 settled(v) = (tail = v[(2 * length(v) ÷ 3 + 1):end]; sqrt(sum(abs2, tail) / length(tail)))
 
 # Report the residuals against the noise each measurement was simulated with
-println(&quot;records             : &quot;, length(records))
+println(&quot;observations        : &quot;, length(observations))
 println(&quot;postfit RMS, range  : &quot;, round(settled(range_post) * 1e3, digits = 2),
         &quot; m    (noise 15 m)&quot;)
 println(&quot;postfit RMS, Doppler: &quot;, round(settled(doppler_post) * 1e6, digits = 2),
         &quot; mm/s (noise 20 mm/s)&quot;)
-println(&quot;final sigma, position: &quot;, round(sigma_position[end] * 1e3, digits = 2), &quot; m&quot;)</code></pre><h2 id="Plot-the-Residuals"><a class="docs-heading-anchor" href="#Plot-the-Residuals">Plot the Residuals</a><a id="Plot-the-Residuals-1"></a><a class="docs-heading-anchor-permalink" href="#Plot-the-Residuals" title="Permalink"></a></h2><p>The loop above recorded a postfit residual and a position sigma at each observation, so both plot against the same <code>obs_times</code>.</p><pre><code class="language-julia hljs"># Split the residuals and their times by measurement type
-hours   = obs_times ./ 3600
+println(&quot;final sigma, position: &quot;, round(sigma_position[end] * 1e3, digits = 2), &quot; m&quot;)</code></pre><h2 id="Plot-the-Residuals"><a class="docs-heading-anchor" href="#Plot-the-Residuals">Plot the Residuals</a><a id="Plot-the-Residuals-1"></a><a class="docs-heading-anchor-permalink" href="#Plot-the-Residuals" title="Permalink"></a></h2><p>The loop above recorded a postfit residual and a position sigma at each observation, so both plot against the same times.</p><pre><code class="language-julia hljs"># Split the residuals and their times by measurement type
+hours   = [r.epoch - epoch for r in observations] .* 24    # a time difference is in days
 t_rng   = hours[is_range]
 t_dop   = hours[.!is_range]
 
@@ -112,4 +106,4 @@ panel!(&quot;Stepped Filter Doppler Residuals&quot;;
 xyplot(&quot;Stepped Filter Position Sigma&quot;, hours, sigma_position .* 1e3)
 panel!(&quot;Stepped Filter Position Sigma&quot;;
        xaxis_title = &quot;hours from epoch&quot;, yaxis_title = &quot;position sigma (m)&quot;,
-       yaxis_type = &quot;log&quot;)</code></pre></article><nav class="docs-footer"><a class="docs-footer-prevpage" href="../Ex_ExtendedKalmanFilter/">« Extended Kalman filter</a><a class="docs-footer-nextpage" href="../Ex_EphemerisOEM/">CCSDS OEM »</a><div class="flexbox-break"></div><p class="footer-message">Powered by <a href="https://github.com/JuliaDocs/Documenter.jl">Documenter.jl</a> and the <a href="https://julialang.org/">Julia Programming Language</a>.</p></nav></div><div class="modal" id="documenter-settings"><div class="modal-background"></div><div class="modal-card"><header class="modal-card-head"><p class="modal-card-title">Settings</p><button class="delete"></button></header><section class="modal-card-body"><p><label class="label">Theme</label><div class="select"><select id="documenter-themepicker"><option value="auto">Automatic (OS)</option><option value="documenter-light">documenter-light</option><option value="documenter-dark">documenter-dark</option><option value="catppuccin-latte">catppuccin-latte</option><option value="catppuccin-frappe">catppuccin-frappe</option><option value="catppuccin-macchiato">catppuccin-macchiato</option><option value="catppuccin-mocha">catppuccin-mocha</option></select></div></p><hr/><p>This document was generated with <a href="https://github.com/JuliaDocs/Documenter.jl">Documenter.jl</a> version 1.20.0 on <span class="colophon-date" title="Sunday 15 November 2026 12:25">Sunday 15 November 2026</span>. Using Julia version 1.12.7.</p></section><footer class="modal-card-foot"></footer></div></div></div></body></html>
+       yaxis_type = &quot;log&quot;)</code></pre></article><nav class="docs-footer"><a class="docs-footer-prevpage" href="../Ex_ExtendedKalmanFilter/">« Extended Kalman filter</a><a class="docs-footer-nextpage" href="../Ex_EphemerisOEM/">CCSDS OEM »</a><div class="flexbox-break"></div><p class="footer-message">Powered by <a href="https://github.com/JuliaDocs/Documenter.jl">Documenter.jl</a> and the <a href="https://julialang.org/">Julia Programming Language</a>.</p></nav></div><div class="modal" id="documenter-settings"><div class="modal-background"></div><div class="modal-card"><header class="modal-card-head"><p class="modal-card-title">Settings</p><button class="delete"></button></header><section class="modal-card-body"><p><label class="label">Theme</label><div class="select"><select id="documenter-themepicker"><option value="auto">Automatic (OS)</option><option value="documenter-light">documenter-light</option><option value="documenter-dark">documenter-dark</option><option value="catppuccin-latte">catppuccin-latte</option><option value="catppuccin-frappe">catppuccin-frappe</option><option value="catppuccin-macchiato">catppuccin-macchiato</option><option value="catppuccin-mocha">catppuccin-mocha</option></select></div></p><hr/><p>This document was generated with <a href="https://github.com/JuliaDocs/Documenter.jl">Documenter.jl</a> version 1.20.0 on <span class="colophon-date" title="Tuesday 29 December 2026 16:14">Tuesday 29 December 2026</span>. Using Julia version 1.12.7.</p></section><footer class="modal-card-foot"></footer></div></div></div></body></html>

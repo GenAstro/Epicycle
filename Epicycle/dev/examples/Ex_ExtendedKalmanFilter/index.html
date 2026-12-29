@@ -30,7 +30,7 @@ epoch   = Time(&quot;2020-03-01T00:00:00.000&quot;, TT(), ISOT())
 y_truth = [6878.137, 0.0, 0.0, 0.0, 4.71754, 5.99820]
 truth = Spacecraft(state = CartesianState(copy(y_truth)),
                    time = epoch,
-                   name = &quot;Sat (truth)&quot;)</code></pre><h2 id="Simulate-the-Tracking-Data"><a class="docs-heading-anchor" href="#Simulate-the-Tracking-Data">Simulate the Tracking Data</a><a id="Simulate-the-Tracking-Data-1"></a><a class="docs-heading-anchor-permalink" href="#Simulate-the-Tracking-Data" title="Permalink"></a></h2><p>Define two-way range and Doppler measurements between each station and the spacecraft. The simulated one-sigma noise is 15 m for range and 2 cm/s for Doppler.</p><pre><code class="language-julia hljs"># Build the range and Doppler measurement models
+                   name = &quot;Sat&quot;)</code></pre><h2 id="Simulate-the-Tracking-Data"><a class="docs-heading-anchor" href="#Simulate-the-Tracking-Data">Simulate the Tracking Data</a><a id="Simulate-the-Tracking-Data-1"></a><a class="docs-heading-anchor-permalink" href="#Simulate-the-Tracking-Data" title="Permalink"></a></h2><p>Define two-way range and Doppler measurements between each station and the spacecraft. The simulated one-sigma noise is 15 m for range and 2 cm/s for Doppler.</p><pre><code class="language-julia hljs"># Build the range and Doppler measurement models
 range_data(sc) = [TwoWayRange(SignalPath(gs, sc, gs);
                               noise = MeasurementNoise(15.0e-3)) for gs in stations]
 
@@ -39,17 +39,18 @@ doppler_data(sc) = [TwoWayDoppler(SignalPath(gs, sc, gs);
 
 tracking(sc) = AbstractMeasurement[range_data(sc); doppler_data(sc)]
 
-# Simulate measurements every 30 seconds for six hours
-records = simulate(tracking(truth), truth, propagator(), 30.0:30.0:21600.0; seed = 42)</code></pre><h2 id="Run-the-Extended-Kalman-Filter"><a class="docs-heading-anchor" href="#Run-the-Extended-Kalman-Filter">Run the Extended Kalman Filter</a><a id="Run-the-Extended-Kalman-Filter-1"></a><a class="docs-heading-anchor-permalink" href="#Run-the-Extended-Kalman-Filter" title="Permalink"></a></h2><p>Begin from a perturbed Cartesian state and specify the a priori covariance and process noise. <code>Sequential</code> processes the observations forward in time, then the RTS smoother updates the estimates backward through the arc.</p><pre><code class="language-julia hljs"># Perturb the truth state to form the a priori estimate
+# Simulate a measurement every 30 seconds for six hours
+stop = Time(&quot;2020-03-01T06:00:00.000&quot;, TT(), ISOT())
+observations = simulate(tracking(truth), propagator(); span = (epoch, stop), dt = 30.0, seed = 42)</code></pre><h2 id="Run-the-Extended-Kalman-Filter"><a class="docs-heading-anchor" href="#Run-the-Extended-Kalman-Filter">Run the Extended Kalman Filter</a><a id="Run-the-Extended-Kalman-Filter-1"></a><a class="docs-heading-anchor-permalink" href="#Run-the-Extended-Kalman-Filter" title="Permalink"></a></h2><p>Begin from a perturbed Cartesian state and specify the a priori covariance and process noise. <code>EKF</code> processes the observations forward in time, then the RTS smoother updates the estimates backward through the arc.</p><pre><code class="language-julia hljs"># Perturb the truth state to form the a priori estimate
 guess = y_truth .+ [1.0, -1.0, 0.5, 1e-3, -1e-3, 5e-4]
 sat   = Spacecraft(state = CartesianState(copy(guess)),
                    time = epoch,
-                   name = &quot;Sat (estimate)&quot;)
+                   name = &quot;Sat&quot;)
 
 # Vary the spacecraft state and assign its covariance and process noise
 y0 = Vary(state, sat;
           guess = guess,
-          covariance = [1e2, 1e2, 1e2, 1e-2, 1e-2, 1e-2],
+          sigma = [10.0, 10.0, 10.0, 0.1, 0.1, 0.1],
           process_noise = DiagonalSNC([0.0, 0.0, 0.0, 1e-12, 1e-12, 1e-12]))
 
 # Assemble the orbit-determination problem
@@ -59,25 +60,23 @@ problem = ODProblem(spacecraft = sat,
                     solve_for = [y0])
 
 # Run the EKF and RTS smoother
-fit = solve!(problem, records; method = Sequential(iterations = 1, smoother = RTS()))</code></pre><h2 id="Report-the-Residuals"><a class="docs-heading-anchor" href="#Report-the-Residuals">Report the Residuals</a><a id="Report-the-Residuals-1"></a><a class="docs-heading-anchor-permalink" href="#Report-the-Residuals" title="Permalink"></a></h2><p>Separate the postfit range and Doppler residuals, then compare their settled RMS values with the noise used to generate the measurements.</p><pre><code class="language-julia hljs"># Collect postfit residuals by measurement type
-range_post = [r.postfit[1] for (r, obs) in zip(fit.ekf.records, records)
-              if obs.measurement_type === :RANGE]
-
-doppler_post = [r.postfit[1] for (r, obs) in zip(fit.ekf.records, records)
-                if obs.measurement_type === :DOPPLER]
+fit = solve!(problem, observations; method = EKF(iterations = 1, smoother = RTS()))</code></pre><h2 id="Report-the-Residuals"><a class="docs-heading-anchor" href="#Report-the-Residuals">Report the Residuals</a><a id="Report-the-Residuals-1"></a><a class="docs-heading-anchor-permalink" href="#Report-the-Residuals" title="Permalink"></a></h2><p>Separate the postfit range and Doppler residuals, then compare their settled RMS values with the noise used to generate the measurements.</p><pre><code class="language-julia hljs"># Collect postfit residuals by measurement type; `fit.residuals` is in the observations&#39; order
+is_range = [r isa TwoWayRangeObservation for r in observations]
+range_post   = fit.residuals[is_range]
+doppler_post = fit.residuals[.!is_range]
 
 # Compute RMS after the filter has settled
 settled(v) = (tail = v[(2 * length(v) ÷ 3 + 1):end]; sqrt(sum(abs2, tail) / length(tail)))
 
 # Compare postfit RMS with the simulated measurement noise
-println(&quot;records             : &quot;, length(records))
+println(&quot;observations        : &quot;, length(observations))
 println(&quot;postfit RMS, range  : &quot;, round(settled(range_post) * 1e3, digits = 2),
         &quot; m    (noise 15 m)&quot;)
 println(&quot;postfit RMS, Doppler: &quot;, round(settled(doppler_post) * 1e6, digits = 2),
-        &quot; mm/s (noise 20 mm/s)&quot;)</code></pre><h2 id="Plot-the-Residuals"><a class="docs-heading-anchor" href="#Plot-the-Residuals">Plot the Residuals</a><a id="Plot-the-Residuals-1"></a><a class="docs-heading-anchor-permalink" href="#Plot-the-Residuals" title="Permalink"></a></h2><p>Each <code>EKFRecord</code> carries the epoch, the postfit residual and the updated covariance, so the residuals and the formal sigma they should sit inside come from the same record.</p><pre><code class="language-julia hljs"># Pair each record with its epoch, station and measurement type
-recs  = fit.ekf.records
-rows  = [(r.t / 3600, r.postfit[1], o.participant_1, o.measurement_type)
-         for (r, o) in zip(recs, records)]
+        &quot; mm/s (noise 20 mm/s)&quot;)</code></pre><h2 id="Plot-the-Residuals"><a class="docs-heading-anchor" href="#Plot-the-Residuals">Plot the Residuals</a><a id="Plot-the-Residuals-1"></a><a class="docs-heading-anchor-permalink" href="#Plot-the-Residuals" title="Permalink"></a></h2><p><code>fit.steps</code> holds, for each observation, the filter&#39;s estimate and covariance after its update, so the residuals and the formal sigma they should sit inside come from the same fit.</p><pre><code class="language-julia hljs"># Pair each residual with its epoch, station and measurement type
+hours = [r.epoch - epoch for r in observations] .* 24      # a time difference is in days
+rows  = [(hours[k], fit.residuals[k], observations[k].participants[1], typeof(observations[k]))
+         for k in eachindex(observations)]
 
 # Add one trace per station, in a function so the loop variables stay out of Main
 function plot_station!(panel, kind, station, colour, scale)
@@ -90,7 +89,7 @@ const STATION_COLOURS = ((&quot;DSS-14&quot;, &quot;rgb(30,90,200)&quot;), (&quo
 
 # Plot the range residuals in metres, one trace per station
 for (station, colour) in STATION_COLOURS
-    plot_station!(&quot;EKF Range Residuals&quot;, :RANGE, station, colour, 1e3)
+    plot_station!(&quot;EKF Range Residuals&quot;, TwoWayRangeObservation, station, colour, 1e3)
 end
 panel!(&quot;EKF Range Residuals&quot;;
        xaxis_title = &quot;hours from epoch&quot;, yaxis_title = &quot;range residual (m)&quot;,
@@ -98,7 +97,7 @@ panel!(&quot;EKF Range Residuals&quot;;
 
 # Plot the Doppler residuals in millimetres per second, one trace per station
 for (station, colour) in STATION_COLOURS
-    plot_station!(&quot;EKF Doppler Residuals&quot;, :DOPPLER, station, colour, 1e6)
+    plot_station!(&quot;EKF Doppler Residuals&quot;, TwoWayDopplerObservation, station, colour, 1e6)
 end
 panel!(&quot;EKF Doppler Residuals&quot;;
        xaxis_title = &quot;hours from epoch&quot;, yaxis_title = &quot;Doppler residual (mm/s)&quot;,
@@ -106,9 +105,8 @@ panel!(&quot;EKF Doppler Residuals&quot;;
        legend_orientation = &quot;h&quot;)
 
 # Plot the formal position sigma as the filter converges
-t_all = [r.t for r in recs] ./ 3600
-sig_r = [sqrt(r.P_post[1, 1] + r.P_post[2, 2] + r.P_post[3, 3]) * 1e3 for r in recs]
-xyplot(&quot;EKF Position Sigma&quot;, t_all, sig_r)
+sig_r = [sqrt(sum(diag(s.covariance)[1:3])) * 1e3 for s in fit.steps]
+xyplot(&quot;EKF Position Sigma&quot;, hours, sig_r)
 panel!(&quot;EKF Position Sigma&quot;;
        xaxis_title = &quot;hours from epoch&quot;, yaxis_title = &quot;position sigma (m)&quot;,
-       yaxis_type = &quot;log&quot;)</code></pre></article><nav class="docs-footer"><a class="docs-footer-prevpage" href="../Ex_OrbitDetermination/">« Batch least squares</a><a class="docs-footer-nextpage" href="../Ex_SteppedKalmanFilter/">Stepping the filter »</a><div class="flexbox-break"></div><p class="footer-message">Powered by <a href="https://github.com/JuliaDocs/Documenter.jl">Documenter.jl</a> and the <a href="https://julialang.org/">Julia Programming Language</a>.</p></nav></div><div class="modal" id="documenter-settings"><div class="modal-background"></div><div class="modal-card"><header class="modal-card-head"><p class="modal-card-title">Settings</p><button class="delete"></button></header><section class="modal-card-body"><p><label class="label">Theme</label><div class="select"><select id="documenter-themepicker"><option value="auto">Automatic (OS)</option><option value="documenter-light">documenter-light</option><option value="documenter-dark">documenter-dark</option><option value="catppuccin-latte">catppuccin-latte</option><option value="catppuccin-frappe">catppuccin-frappe</option><option value="catppuccin-macchiato">catppuccin-macchiato</option><option value="catppuccin-mocha">catppuccin-mocha</option></select></div></p><hr/><p>This document was generated with <a href="https://github.com/JuliaDocs/Documenter.jl">Documenter.jl</a> version 1.20.0 on <span class="colophon-date" title="Sunday 15 November 2026 12:25">Sunday 15 November 2026</span>. Using Julia version 1.12.7.</p></section><footer class="modal-card-foot"></footer></div></div></div></body></html>
+       yaxis_type = &quot;log&quot;)</code></pre></article><nav class="docs-footer"><a class="docs-footer-prevpage" href="../Ex_OrbitDetermination/">« Batch least squares</a><a class="docs-footer-nextpage" href="../Ex_SteppedKalmanFilter/">Stepping the filter »</a><div class="flexbox-break"></div><p class="footer-message">Powered by <a href="https://github.com/JuliaDocs/Documenter.jl">Documenter.jl</a> and the <a href="https://julialang.org/">Julia Programming Language</a>.</p></nav></div><div class="modal" id="documenter-settings"><div class="modal-background"></div><div class="modal-card"><header class="modal-card-head"><p class="modal-card-title">Settings</p><button class="delete"></button></header><section class="modal-card-body"><p><label class="label">Theme</label><div class="select"><select id="documenter-themepicker"><option value="auto">Automatic (OS)</option><option value="documenter-light">documenter-light</option><option value="documenter-dark">documenter-dark</option><option value="catppuccin-latte">catppuccin-latte</option><option value="catppuccin-frappe">catppuccin-frappe</option><option value="catppuccin-macchiato">catppuccin-macchiato</option><option value="catppuccin-mocha">catppuccin-mocha</option></select></div></p><hr/><p>This document was generated with <a href="https://github.com/JuliaDocs/Documenter.jl">Documenter.jl</a> version 1.20.0 on <span class="colophon-date" title="Tuesday 29 December 2026 16:14">Tuesday 29 December 2026</span>. Using Julia version 1.12.7.</p></section><footer class="modal-card-foot"></footer></div></div></div></body></html>
