@@ -7,6 +7,7 @@
 using Test
 using StaticArrays: SVector
 using AstroStates, AstroEpochs, AstroFrames, AstroUniverse, AstroModels
+using AstroRoutines: Lagrange
 
 const _HE_T0 = Time("2026-10-21T00:00:00", TAI(), ISOT())
 const _HE_CS = CoordinateSystem(earth, ICRF())
@@ -269,4 +270,30 @@ end
     @test length(coverage(h)) == 1
     push!(h[1].times, _he_t(660.0)); push!(h[1].states, _he_state(660.0))
     @test abs((only(coverage(h))[2] - _he_t(660.0)) * 86400) < 1e-6
+end
+
+@testset "a segment of few points is read with its velocities" begin
+    # A circular orbit, so that the state between the points is exact
+    r, mu = 6800.0, 398600.4418
+    n = sqrt(mu / r^3)
+    orbit(s) = [r * cos(n * s), r * sin(n * s), 0.0, -r * n * sin(n * s), r * n * cos(n * s), 0.0]
+    segment(secs; kw...) = HistorySegment([_he_t(s) for s in secs], [CartesianState(orbit(s)) for s in secs], _HE_CS; kw...)
+    off(h, s) = (d = to_vector(CartesianState(state_at(h, _he_t(s)))) - orbit(s); (sqrt(sum(abs2, d[1:3])), sqrt(sum(abs2, d[4:6]))))
+
+    # Two points 120 s apart: 15.6 km off in the middle when read by positions alone
+    dr, dv = off(_he_history(segment((0.0, 120.0))), 60.0)
+    @test dr < 0.01                          # km
+    @test dv < 2e-4                          # km/s
+
+    # More points only help, up to the eight that Lagrange degree 7 needs, and either way of flight
+    for N in 3:9, back in (false, true)
+        secs = collect(range(0.0, 120.0; length = N))
+        h = _he_history(segment(back ? reverse(secs) : secs))
+        worst = maximum(first(off(h, s)) for s in range(0.0, 120.0; length = 41))
+        @test worst < 1e-4
+    end
+
+    # A method the segment declares is kept
+    declared = _he_history(segment((0.0, 120.0); metadata = Dict{String,Any}("interpolation" => Lagrange(1))))
+    @test first(off(declared, 60.0)) > 10
 end

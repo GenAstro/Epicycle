@@ -63,7 +63,7 @@ universal-variable Kepler solver following the EMTG `KeplerPropagatorTimeDomain`
 - `need_stm::Bool`: Whether to return the state transition matrix.
 - `need_time_partials::Bool`: Whether to return the state derivative with respect to elapsed time.
 - `alphatol::Float64`: Tolerance used to distinguish elliptic, parabolic, and hyperbolic motion.
-- `Xtol::Float64`: Universal-anomaly convergence tolerance.
+- `Xtol::Float64`: Universal-anomaly convergence tolerance, or what rounding allows where that is larger.
 - `maximum_order::Int`: Highest universal-variable series order attempted.
 - `maximum_iterations_per_order::Int`: Iteration limit at each series order.
 
@@ -72,6 +72,9 @@ Position, velocity, `mu`, and `dt` must use consistent units. The state is
 returned in the same frame as `state0`. A zero `dt` returns `state0`, the identity
 STM and `[v; -mu r / |r|³]`. Throws an `ArgumentError` when `state0`
 does not contain six elements, `mu` is not positive, or the initial radius is zero.
+Check `converged` before using the state. It is `false` when the iteration ran out, and when rounding
+could move the position by more than a millionth of the larger of the two radii, as on a hyperbola that
+starts thousands of astronomical units from the center.
 
 # Returns
 `KeplerPropagationResult` containing propagated state and requested partial derivatives.
@@ -142,6 +145,21 @@ function kepler_propagate_time_domain(
     sqmalpha = alpha < -alphatol ? sqrt(-alpha) : zero(T)
 
     X_new = alpha > alphatol ? alpha * sqmu * T(dt) : T(0.1) * sqmu * T(dt) / r0
+    # The time equation rises with X everywhere, its slope being the radius, so one X between 0 and
+    # `far` satisfies it and each evaluation narrows that range. On a hyperbola the anomaly gained
+    # in a given time is largest across periapsis at e = 1, where 2sinh(ΔH/2) - ΔH = n|dt|; that
+    # keeps ΔH below 2asinh(n|dt|), or below 4.4 on a short arc.
+    ahead = dt > 0
+    near = zero(T)
+    far = T(ahead ? Inf : -Inf)
+    if alpha < -alphatol
+        gain = max(T(4.4), 2 * asinh(sqmu * abs(T(dt)) * sqmalpha^3)) / sqmalpha
+        far = ahead ? gain : -gain
+        abs(X_new) > gain && (X_new = far / 2)
+    end
+    bisected = false            # X_new is a midpoint, whose AD partials are not those of the root
+    rounding = zero(T)          # the change in X that rounding of the time equation can cause
+
     X  = T(1.0e100)
     dX = T(1.0e100)
     r  = r0
@@ -157,7 +175,7 @@ function kepler_propagate_time_domain(
     converged = false
 
     # Laguerre-Conway-Der iteration on Kepler's universal equation (Battin §4.5)
-    while abs(X - X_new) > Xtol && N < maximum_order
+    while (abs(X - X_new) > Xtol || bisected) && N < maximum_order
         iteration_this_N += 1
         total_iterations += 1
         if iteration_this_N >= maximum_iterations_per_order
@@ -182,15 +200,6 @@ function kepler_propagate_time_domain(
             U0 = 1.0 - alpha * U2
         elseif alpha < -alphatol
             sqmalphaX = sqmalpha * X
-            if sqmalphaX > 30.0 || sqmalphaX < -30.0
-                if N < maximum_order
-                    N += 1
-                    iteration_this_N = 0
-                    continue
-                else
-                    break
-                end
-            end
             y = alpha * X * X
             if -y < STUMPFF_SERIES_LIMIT
                 C, S = stumpff_series(y)
@@ -227,9 +236,21 @@ function kepler_propagate_time_domain(
         end
 
         X_new -= dX
+
+        # A step that leaves the range is replaced by the middle of it.
+        rounding = 8 * eps(Float64) * (abs(r0 * U1) + abs(sigma0 * U2) + abs(U3) + abs(sqmu * T(dt))) / abs(r) +
+                   4 * eps(Float64) * abs(X)
+        (FX > 0) == ahead ? (far = X) : (near = X)
+        bisected = abs(dX) > max(Xtol, rounding) && !(min(near, far) <= X_new <= max(near, far))
+        bisected && (X_new = isfinite(far) ? (near + far) / 2 : 2 * near)
     end
 
-    converged = abs(X - X_new) <= Xtol
+    # Xtol can be finer than Float64 resolves on a large orbit or far from the center. There the
+    # solve has converged once rounding accounts for the last step, unless rounding could move the
+    # position by more than a millionth of the larger radius.
+    speed = sqrt(max(2 / abs(r) - alpha, zero(T)))      # over sqrt(mu)
+    converged = !bisected && abs(X - X_new) <= max(Xtol, rounding) &&
+                rounding * abs(r) * speed <= 1.0e-6 * max(abs(r), r0)
 
     # Lagrange coefficients F, G, Ḟ, Ġ (Battin §4.4)
     F  = 1.0 - U2 / r0
