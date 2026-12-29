@@ -19,6 +19,10 @@ using LinearAlgebra
 using Printf
 import Random        # check_sparsity samples the variable bounds repeatably
 using Dates          # the spec layer stamps a solver log with the time
+# `solve!` and `step!` are CommonSolve's verbs, the ones SciML's packages export too. Adding
+# methods to them, rather than defining our own, keeps a script that loads both from finding two
+# functions of the same name and refusing to call either.
+import CommonSolve: solve!, step!
 
 using EpicycleBase
 using AstroManeuvers

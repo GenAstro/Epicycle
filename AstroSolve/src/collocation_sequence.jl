@@ -15,12 +15,6 @@
 # shooting_sequence.jl, which this file precedes, so they are declared here and
 # given methods there. A transcription in another package adds its methods the
 # same way.
-# `solve!` is the verb a user writes, and what it solves depends on what it is
-# given: a sequence, a single phase, an estimation problem. Those live in
-# different packages, so the generic has to be declared somewhere all of them
-# can see, and adding a method is how each one joins.
-function solve! end
-
 function sequence_sf_phases end
 function solve_trajectory_shooting! end
 function initialize_shooting! end
