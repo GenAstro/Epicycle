@@ -622,7 +622,8 @@ Brouwer-Lyddane mean orbital elements with secular, long-period, and short-perio
 - Mean elements average out the short- and long-period oscillations, leaving the slowly-varying secular orbit; convert to/from osculating `KeplerianState` with `kep_to_brouwer_mean_long` / `brouwer_mean_long_to_kep`.
 - Earth-only in this release; a conversion with a non-Earth `μ`, or outside the theory's domain,
   warns and returns NaNs.
-- Brouwer (1959) satellite theory with Lyddane (1963) small-eccentricity/inclination handling.
+- Brouwer (1959) satellite theory with Lyddane (1963) small-eccentricity/inclination handling,
+  and Phipps (1992) handling of the critical inclination. See `kep_to_brouwer_mean_long`.
 
 # Examples
 ```julia

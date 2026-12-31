@@ -58,9 +58,8 @@ end
     @test all(isfinite, ml) && length(ml) == 6
 end
 
-# Near the critical inclinations (~63.4° and ~116.6°) |bisubc| ≥ 0.001 zeroes the long-period
-# terms, so the LONG theory is degraded there and warns. SHORT has no such branch and stays
-# accurate. bisubc carries the sign of θ⁵, so a test on its signed value would miss 116.6°.
+# Near the critical inclinations (~63.4° and ~116.6°) the long-period divisor is bounded, so the
+# LONG theory is less accurate there and warns. SHORT has no such divisor and stays accurate.
 @testset "BROU critical-inclination degradation (i≈63.4°)" begin
     osc = [9000.0, 0.05, deg2rad(63.4), deg2rad(15.0), deg2rad(70.0), deg2rad(100.0)]
     @test _rt_err(brouwer_mean_short_to_kep(kep_to_brouwer_mean_short(osc, _BROU_MU), _BROU_MU), osc) < 1e-5
@@ -68,9 +67,8 @@ end
     @test all(isfinite, ml) && length(ml) == 6
 end
 
-# Where the long-period corrections are dropped, the orbit must still keep its orientation. With
-# them dropped there is nothing in the theory that depends on Ω, so turning the node turns the
-# orbit about z: the returned node moves with it and every other element stays put.
+# The zonal field has no longitude in it, so nothing in the theory depends on Ω, and turning the
+# node turns the orbit about z: the returned node moves with it and every other element stays put.
 @testset "BROU critical inclination keeps the orientation [AS-10]" begin
     mean(Ω) = [9000.0, 0.05, deg2rad(63.4), Ω, 0.4, 1.0]
     o1 = @test_logs (:warn, r"near critical") brouwer_mean_long_to_kep(mean(0.3), _BROU_MU)
@@ -81,8 +79,8 @@ end
 end
 
 @testset "BROU osculating→mean iteration warns on every exit but convergence [AS-7, AS-10]" begin
-    # The residual stops falling: near-circular at the critical inclination
-    stall = [7000.0, 0.0, deg2rad(63.4), 0.17, 0.0, 0.0]
+    # The residual stops falling: eccentric, just short of the switch to the pseudostate at 175°
+    stall = [18000.0, 0.5, deg2rad(174.5), 0.17, 0.5, 5.0]
     m = @test_logs (:warn, r"did not converge \(relative position residual") match_mode=:any kep_to_brouwer_mean_long(stall, _BROU_MU)
     @test all(isfinite, m)
     # An estimate leaves the theory's domain
@@ -100,6 +98,176 @@ end
         osc = @test_logs (:warn, r"near critical") match_mode=:any brouwer_mean_long_to_kep(mean, _BROU_MU)
         @test all(isfinite, osc)
         @test abs(osc[3] - mean[3]) < 1e-3
+    end
+end
+
+# ---------------------------------------------------------------------------
+# The critical inclination. 1/x, with x = 1 - 5cos²i, is replaced by (1 - exp(-100x²))/x, as in
+# the US Navy's PPT2 model (Phipps 1992, eqs. 2.46-2.48) and Orekit. The comment above
+# `_critical_inclination_factor` in src/brouwer.jl gives the reasons.
+# ---------------------------------------------------------------------------
+# Phipps's own way of evaluating it, eqs. 2.47 and 2.48, which is also Orekit's: a series for
+# (1 - exp(-βx²))/x and a product that raises β = 100/2¹¹ to 100.
+function _phipps_t2(x)
+    β = 100 / 2^11
+    series = sum((-1)^n * (β * x^2)^n / factorial(n + 1) for n in 0:12)
+    return β * x * series * prod(1 + exp(-2.0^n * β * x^2) for n in 0:10)
+end
+
+@testset "BROU critical-inclination factor [AS-10]" begin
+    T2 = AstroStates._critical_inclination_factor
+    for x in (1e-12, 1e-9, 0.99e-8, 1.01e-8, 1e-6, 1e-3, 0.05, 0.112, 0.3, 0.7, 1.0)
+        @test T2(x) ≈ _phipps_t2(x) rtol = 1e-13
+        @test T2(-x) == -T2(x)
+    end
+    @test T2(0.0) == 0.0
+    @test maximum(abs(T2(x)) for x in -4:1e-4:1) < 6.4
+    # Away from the critical inclination it is 1/x
+    for i in (0.0, 28.5, 58.0, 70.0, 90.0, 98.0, 110.0, 122.0, 180.0)
+        x = 1 - 5cosd(i)^2
+        @test T2(x) ≈ 1 / x rtol = 1e-7
+    end
+    # and its derivative is finite through zero, where 1/x has none
+    @test ForwardDiff.derivative(T2, 0.0) == 100.0
+    for x in (0.5e-8, 2e-8, 1e-4, 0.1)
+        @test ForwardDiff.derivative(T2, x) ≈ 200exp(-100x^2) + expm1(-100x^2) / x^2 rtol = 1e-7
+    end
+end
+
+_brou_cart(k) = kep_to_cart(k, _BROU_MU)
+_silent(f, x...) = Base.CoreLogging.with_logger(() -> f(x...), Base.CoreLogging.NullLogger())
+# How far the periodic terms move the spacecraft, km, from the mean elements read as osculating
+function _brou_shift(mean)
+    osc = _silent(brouwer_mean_long_to_kep, mean, _BROU_MU)
+    ref = [mean[1:5]; AstroStates._mean_to_true_anom(mean[6], mean[2])]
+    return (_brou_cart(osc) - _brou_cart(ref))[1:3]
+end
+
+@testset "BROU long-period terms are bounded and continuous through 63.4° and 116.6° [AS-10]" begin
+    # A near-circular orbit used to move by up to thousands of kilometres here, with no warning
+    for e in (0.0, 0.0005, 0.002, 0.01, 0.05), side in (identity, i -> 180 - i), ω in (0.3, 2.0, 4.5)
+        shifts = [_brou_shift([7000.0, e, deg2rad(side(i)), 0.4, ω, 0.2]) for i in 60:0.01:67]
+        @test all(d -> all(isfinite, d), shifts)
+        @test maximum(hypot(d...) for d in shifts) < 30.0
+        @test maximum(hypot((b - a)...) for (a, b) in zip(shifts, shifts[2:end])) < 0.2
+    end
+    # exactly at the critical inclination too
+    for i in (acos(1 / sqrt(5)), π - acos(1 / sqrt(5))), e in (0.0, 0.01, 0.7)
+        a = e == 0.7 ? 26600.0 : 7000.0                     # 0.7 is a Molniya orbit
+        @test hypot(_brou_shift([a, e, i, 0.4, 0.3, 0.2])...) < 30.0
+    end
+end
+
+@testset "BROU round trip closes through the critical inclination [FR-BROU-1..2, AS-10]" begin
+    worst = 0.0
+    for e in (0.0005, 0.01, 0.05, 0.3, 0.7), i in [58:0.5:69; 63.4349488; 111:0.5:122; 116.5650512], ω in (0.3, 1.5, 3.0, 4.7)
+        osc  = [6900.0 / (1 - e), e, deg2rad(i), 0.4, ω, 0.2]
+        # a warning about the inclination is due, one about convergence is not
+        logs, mean = Test.collect_test_logs(() -> kep_to_brouwer_mean_long(osc, _BROU_MU))
+        @test !any(l -> occursin("did not converge", l.message), logs)
+        back = _silent(brouwer_mean_long_to_kep, mean, _BROU_MU)
+        x = _brou_cart(osc)
+        worst = max(worst, hypot((_brou_cart(back) - x)[1:3]...) / hypot(x[1:3]...))
+    end
+    @test worst < 1e-7
+end
+
+@testset "BROU critical-inclination warning depends on inclination alone [AS-7]" begin
+    for e in (0.0, 1e-4, 0.05, 0.3), f in (brouwer_mean_long_to_kep, kep_to_brouwer_mean_long)
+        for i in (59.0, 63.4, 65.7, 114.3, 116.6, 121.0)
+            @test_logs (:warn, r"near critical") f([9500.0, e, deg2rad(i), 0.4, 0.3, 0.2], _BROU_MU)
+        end
+        for i in (28.5, 58.7, 65.9, 90.0, 114.1, 121.3)
+            @test_logs f([9500.0, e, deg2rad(i), 0.4, 0.3, 0.2], _BROU_MU)
+        end
+    end
+    for f in (brouwer_mean_short_to_kep, kep_to_brouwer_mean_short)
+        @test_logs f([9500.0, 0.01, deg2rad(63.4), 0.4, 0.3, 0.2], _BROU_MU)
+    end
+end
+
+@testset "BROU differentiable at the critical inclination [SR-AD-1]" begin
+    for i in (acos(1 / sqrt(5)), deg2rad(63.4), deg2rad(116.6)), e in (0.002, 0.05)
+        x = [7100.0, e, i, 0.4, 0.8, 1.1]
+        f(y) = _silent(brouwer_mean_long_to_kep, y, _BROU_MU)
+        J = ForwardDiff.jacobian(f, x)
+        h = [1e-2, 1e-6, 1e-6, 1e-6, 1e-6, 1e-6]
+        fd = hcat([(f(x .+ h .* ((1:6) .== k)) .- f(x .- h .* ((1:6) .== k))) ./ 2h[k] for k in 1:6]...)
+        @test all(isfinite, J)
+        @test maximum(abs.(J .- fd)) < 1e-5 * maximum(abs.(fd))
+    end
+end
+
+# GMAT R2026a, BrouwerMeanLong to Cartesian, a = 7000 km, i = 45°, Ω = 0.4, ω = 0.3, M = 0.2 rad.
+# Away from the critical inclination the bounded factor leaves GMAT's result as it was.
+@testset "BROU agrees with GMAT away from the critical inclination [FR-BROU-2]" begin
+    for (e, gmat) in ((0.0005, [4733.761384325638, 4570.368608498054, 2364.56784883325, -5.160101325159889, 2.908353051475689, 4.691371476105969]), (0.05, [4408.127694932022, 4401.879000392408, 2335.758880159222, -5.473124317821336, 2.997251306013561, 4.895584598986389]))
+        got = _brou_cart(brouwer_mean_long_to_kep([7000.0, e, deg2rad(45.0), 0.4, 0.3, 0.2], _BROU_MU))
+        @test got[1:3] ≈ gmat[1:3] atol = 1e-8
+        @test got[4:6] ≈ gmat[4:6] atol = 1e-11
+    end
+end
+
+# ---------------------------------------------------------------------------
+# Independent truth: numerical integration in the field the theory models, J2 to J5.
+# ---------------------------------------------------------------------------
+function _zonal_rates(u)
+    x, y, z, vx, vy, vz = u
+    Re = AstroStates._BROUWER_RE
+    J = (AstroStates._BROUWER_J2, AstroStates._BROUWER_J3, AstroStates._BROUWER_J4, AstroStates._BROUWER_J5)
+    r = sqrt(x^2 + y^2 + z^2); s = z / r
+    P  = ((3s^2 - 1) / 2, (5s^3 - 3s) / 2, (35s^4 - 30s^2 + 3) / 8, (63s^5 - 70s^3 + 15s) / 8)
+    dP = (3s, (15s^2 - 3) / 2, (140s^3 - 60s) / 8, (315s^4 - 210s^2 + 15) / 8)
+    Ur = -_BROU_MU / r^2; Us = 0.0                          # ∂U/∂r and ∂U/∂(z/r)
+    for k in 1:4
+        Ur += _BROU_MU / r^2 * (k + 2) * J[k] * (Re / r)^(k + 1) * P[k]
+        Us -= _BROU_MU / r * J[k] * (Re / r)^(k + 1) * dP[k]
+    end
+    g = (Ur - Us * s / r) / r
+    return (vx, vy, vz, g * x, g * y, g * z + Us / r)
+end
+function _rk4(u, h)
+    k1 = _zonal_rates(u); k2 = _zonal_rates(u .+ h / 2 .* k1)
+    k3 = _zonal_rates(u .+ h / 2 .* k2); k4 = _zonal_rates(u .+ h .* k3)
+    return u .+ h / 6 .* (k1 .+ 2 .* k2 .+ 2 .* k3 .+ k4)
+end
+# Brouwer's secular rates of M, ω and Ω, rad/s
+function _brouwer_rates(m)
+    q = AstroStates._BROUWER_RE / m[1]; n2 = 1 - m[2]^2; n = sqrt(n2); c = cos(m[3])^2
+    y2 = 0.5 * AstroStates._BROUWER_J2 * q^2 / n2^2
+    y4 = -0.375 * AstroStates._BROUWER_J4 * q^4 / n2^4
+    l = 1.5y2 * n * (3c - 1 + y2 / 16 * (-15 + n * (16 + 25n) + c * (30 - n * (96 + 90n) + c * (105 + n * (144 + 25n))))) +
+        0.9375y4 * n * m[2]^2 * (3 - c * (30 - 35c))
+    g = 1.5y2 * (5c - 1) + 0.09375y2^2 * (-35 + n * (24 + 25n) + c * (90 - n * (192 + 126n) + c * (385 + n * (360 + 45n)))) +
+        0.3125y4 * (21 - 9n2 + c * (-270 + 126n2 + c * (385 - 189n2)))
+    h = (-3y2 + 0.375y2^2 * (-5 + n * (12 + 9n) - c * (35 + n * (36 + 5n))) + 1.25y4 * (5 - 3n2) * (3 - 7c)) * cos(m[3])
+    n0 = sqrt(_BROU_MU / m[1]^3)
+    return n0 * (1 + l), n0 * g, n0 * h
+end
+
+@testset "BROU mean elements predict an integrated orbit, 63.4° and 116.6° included [AS-10]" begin
+    # Osculating → mean, a day of secular rates, → osculating, against integration. A first-order
+    # theory leaves tens of metres, and an error in the mean motion, which is fitted in practice.
+    # Reading the elements without the long-period terms, or with 1/x at 63.4°, fails this test.
+    dot3(a, b) = sum(a[1:3] .* b[1:3])
+    for i in (45.0, 62.0, 63.4349488, 64.0, 98.0, 116.5650512), e in (0.002, 0.01)
+        osc = [7200.0, e, deg2rad(i), 0.4, 1.0, 0.2]
+        u = Tuple(_brou_cart(osc)); t = 0.0
+        mean = _silent(kep_to_brouwer_mean_long, osc, _BROU_MU)
+        dM, dω, dΩ = _brouwer_rates(mean)
+        ts = Float64[]; off = Float64[]; along = Float64[]
+        for k in 1:8640
+            u = _rk4(u, 10.0); t += 10.0
+            k % 60 == 0 || continue
+            p = _brou_cart(_silent(brouwer_mean_long_to_kep, mean .+ [0, 0, 0, dΩ, dω, dM] .* t, _BROU_MU))
+            d = p[1:3] .- u[1:3]; v = u[4:6]; vhat = v ./ hypot(v...)
+            a = dot3(d, vhat)
+            push!(ts, t); push!(along, a); push!(off, sqrt(max(dot3(d, d) - a^2, 0.0)))
+        end
+        Q = [ones(length(ts)) ts]
+        along .-= Q * (Q \ along)
+        @test maximum(off) < 0.1
+        @test maximum(abs, along) < 0.15
     end
 end
 
