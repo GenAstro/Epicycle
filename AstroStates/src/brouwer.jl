@@ -250,17 +250,105 @@ function _brouwer_short_mean_to_osc(blms::AbstractVector, μ::Real)
 end
 
 # ============================================================================
+# The critical inclination
+# ============================================================================
+# The long-period terms of Brouwer's theory are divided by x = 1 - 5cos²i, and some by x². It is
+# zero at i = 63.4349° and 116.5651°, where the secular rate of ω vanishes and the terms are no
+# longer periodic. Brouwer (1959) excludes these orbits, and Lyddane (1963), who removed the
+# singularities at e = 0 and i = 0, left this one.
+#
+# What is done here. 1/x is replaced by the bounded function
+#
+#     T₂(x) = (1 - exp(-100x²)) / x
+#
+# which is 0 at x = 0, is never larger than 6.4, and equals 1/x to within 1e-7 of its value below
+# 58° and above 70° (and in the mirrored range about 116.6°).
+#
+# Who uses it.
+# - The US Navy's satellite motion model PPT2 (NAVSPASUR). Phipps (1992), section "Near Critical
+#   Inclination", eqs. 2.46-2.48, citing Solomon (1991), pp. 10-11. The thesis gives the purpose
+#   as preventing an overflow. The 100 is the Navy's value and is not derived from the dynamics.
+# - Orekit's `BrouwerLyddanePropagator`, method `T2`, which cites Phipps.
+# Both evaluate T₂ from a series and a product, because 1 - exp(-100x²) loses its digits for small
+# x. `expm1` keeps them, so the closed form is used here. The tests compare the two.
+#
+# Why GMAT's treatment was dropped. The rest of this file follows GMAT, whose
+# `BrouwerMeanLongToOsculatingElements` sets the long-period terms to zero when
+#
+#     bisubc = 25 cos⁵i γ₂′ e² / x²  ≥  0.001
+#
+# - bisubc goes to zero with e², but the terms do not. A near-circular orbit close to 63.4° kept
+#   the full terms and moved by hundreds of kilometres (800 km at a = 7000 km, e = 0.002, i = 63.4°).
+# - The result jumped at the edge of the band.
+# - The terms it zeroed included short-period ones, which have no singularity.
+# GMAT R2026a behaves this way. Its test is also on the signed value, so it never acts near 116.6°,
+# and where it acts it sets Ω + ω + M to zero, which moves the spacecraft along its orbit. Results
+# here therefore differ from GMAT's between about 58° and 69°, and 111° and 122°.
+#
+# How good it is. Predictions from an osculating state (a = 7200 km, e = 0.01) through these mean
+# elements and Brouwer's secular rates, against numerical integration with the same J2-J5, after
+# removing a linear along-track drift, over 40 days (RMS, km):
+#
+#     i            radial and cross-track      along-track
+#                  1/x         T₂              1/x       T₂
+#     45°          0.22        0.22            0.19      0.19
+#     62°          0.17        0.18            0.12      0.42
+#     63°          0.58        0.53            0.36      1.06
+#     63.4349°     undefined   0.61            undefined 1.15
+#     64°          1.22        0.59            0.77      1.01
+#     66°          0.27        0.28            0.27      0.29
+#
+# Dropping the long-period terms outright, the other published remedy (Breakwell & Vagners 1970,
+# as cited by doi:10.1007/s10569-022-10067-7), gives 0.87 and 1.34 km at 63.4349°, but 1.47 and
+# 2.64 km at 62°, and leaves a jump at the edge of the range it is applied in.
+#
+# T₂ makes the conversion bounded, smooth and invertible. It does not make a first-order theory
+# exact at the critical inclination, so both directions still warn there.
+#
+# References
+# - Brouwer (1959), Astronomical Journal 64, 378-396.
+# - Lyddane (1963), Astronomical Journal 68, 555-558.
+# - Breakwell & Vagners (1970), Celestial Mechanics 2, 253-264.
+# - Solomon (1991), as cited by Phipps.
+# - Phipps (1992), Parallelization of the Navy Space Surveillance Center (NAVSPASUR) Satellite
+#   Model, Naval Postgraduate School, Monterey. https://hdl.handle.net/10945/24001
+"""
+    _critical_inclination_factor(x)
+
+The bounded stand-in `(1 - exp(-100x²))/x` for `1/x`, with `x = 1 - 5cos²i`, in the long-period
+terms. The comment above gives its source and the reasons for it. Internal.
+"""
+@inline function _critical_inclination_factor(x::Real)
+    # The limit 100x is exact to rounding here, and unlike the quotient it has a derivative at x = 0
+    abs(x) < 1e-8 && return 100.0*x
+    return -expm1(-100.0*x^2)/x
+end
+
+"""
+    _warn_near_critical(i)
+
+Warn when inclination `i` (rad) is in the range where the long-period theory is less accurate:
+58.80° to 65.78°, or 114.22° to 121.2°. Internal.
+"""
+function _warn_near_critical(i::Real)
+    idg = rad2deg(i)
+    if (58.80 < idg < 65.78) || (114.22 < idg < 121.2)
+        @warn "BrouwerMeanLong: INC is near critical (63.4°/116.6°), where the long-period mean elements are less accurate. The short-period mean elements have no such limit."
+    end
+    return nothing
+end
+
+# ============================================================================
 # CORE (direct): Brouwer-Lyddane mean(long) -> osculating Keplerian (MEAN anomaly)
-# Faithful port of BrouwerMeanLongToOsculatingElements (radians, km).
+# Port of BrouwerMeanLongToOsculatingElements (radians, km), except at the critical inclination.
 # ============================================================================
 """
     _brouwer_long_mean_to_osc(blml, μ)
 
 Direct Brouwer-Lyddane long-period (J2–J5) transform from mean elements `blml = [a, e, i, Ω, ω, M]`
 to osculating Keplerian elements `[a, e, i, Ω, ω, M]` (osculating **mean anomaly** in slot 6).
-Zeroes the long-period terms near the critical inclination (GMAT `bisubc ≥ 0.001`). Radians, km,
-Earth-only. Port of GMAT `BrouwerMeanLongToOsculatingElements`; near the critical inclination it
-keeps the base longitude Ω + ω + M when it drops the corrections. Internal.
+Radians, km, Earth-only. Port of GMAT `BrouwerMeanLongToOsculatingElements`, except that the divisor
+1 - 5cos²i goes through `_critical_inclination_factor`. Internal.
 """
 function _brouwer_long_mean_to_osc(blml::AbstractVector, μ::Real)
     _brouwer_guard_mu(μ, "BrouwerMeanLong")
@@ -322,16 +410,19 @@ function _brouwer_long_mean_to_osc(blml::AbstractVector, μ::Real)
     cs2gta = cos(2.0*aopdp + 2.0*tadp)
     adr2 = adr^2; adr3 = adr2*adr; costa2 = costa^2
 
-    a1 = (0.125*gmp2*cn2)*(1.0 - 11.0*theta2 - 40.0*theta4/(1.0 - 5.0*theta2))
-    a2 = ((5.0/12.0)*g4dg2*cn2)*(1.0 - 8.0*theta4/(1.0 - 5.0*theta2) - 3.0*theta2)
+    # 1/(1 - 5cos²i), bounded at the critical inclination
+    t2 = _critical_inclination_factor(1.0 - 5.0*theta2)
+
+    a1 = (0.125*gmp2*cn2)*(1.0 - 11.0*theta2 - 40.0*theta4*t2)
+    a2 = ((5.0/12.0)*g4dg2*cn2)*(1.0 - 8.0*theta4*t2 - 3.0*theta2)
     a3 = g5dg2*(3.0*eccdp2 + 4.0)
-    a4 = g5dg2*(1.0 - 24.0*theta4/(1.0 - 5.0*theta2) - 9.0*theta2)
-    a5 = (g5dg2*(3.0*eccdp2 + 4.0))*(1.0 - 24.0*theta4/(1.0 - 5.0*theta2) - 9.0*theta2)
+    a4 = g5dg2*(1.0 - 24.0*theta4*t2 - 9.0*theta2)
+    a5 = (g5dg2*(3.0*eccdp2 + 4.0))*(1.0 - 24.0*theta4*t2 - 9.0*theta2)
     a6 = g3dg2*0.25
     sinI = sin(incdp)
     a10 = cn2*sinI
     a7  = a6*a10
-    a8p = g5dg2*eccdp*(1.0 - 16.0*theta4/(1.0 - 5.0*theta2) - 5.0*theta2)
+    a8p = g5dg2*eccdp*(1.0 - 16.0*theta4*t2 - 5.0*theta2)
     a8  = a8p*eccdp
     b13 = eccdp*(a1 - a2)
     b14 = a7 + (5.0/64.0)*a5*a10
@@ -339,10 +430,10 @@ function _brouwer_long_mean_to_osc(blml::AbstractVector, μ::Real)
     a11 = 2.0 + eccdp2
     a12 = 3.0*eccdp2 + 2.0
     a13 = theta2*a12
-    a14 = (5.0*eccdp2 + 2.0)*(theta4/(1.0 - 5.0*theta2))
-    a17 = theta4/((1.0 - 5.0*theta2)^2)
-    a15 = (eccdp2*theta4*theta2)/((1.0 - 5.0*theta2)^2)
-    a16 = theta2/(1.0 - 5.0*theta2)
+    a14 = (5.0*eccdp2 + 2.0)*(theta4*t2)
+    a17 = theta4*t2^2
+    a15 = (eccdp2*theta4*theta2)*t2^2
+    a16 = theta2*t2
     a18 = eccdp*sinI
     a19 = a18/(1.0 + cn)
     a21 = eccdp*theta
@@ -362,9 +453,9 @@ function _brouwer_long_mean_to_osc(blml::AbstractVector, μ::Real)
     b4 = cn*eccdp*(a1 - a2)
     b5 = ((9.0*eccdp2 + 4.0)*a10*a4*(5.0/64.0) + a7)*cn
     b6 = (35.0/384.0)*a8*cn2*cn*sinI
-    b7 = ((cn2*a18)/(1.0 - 5.0*theta2))*(0.125*gmp2*(1.0 - 15.0*theta2) +
+    b7 = ((cn2*a18)*t2)*(0.125*gmp2*(1.0 - 15.0*theta2) +
            (1.0 - 7.0*theta2)*g4dg2*(-(5.0/12.0)))
-    b8 = (5.0/64.0)*(a3*cn2*(1.0 - 9.0*theta2 - 24.0*theta4/(1.0 - 5.0*theta2))) + a6*cn2
+    b8 = (5.0/64.0)*(a3*cn2*(1.0 - 9.0*theta2 - 24.0*theta4*t2)) + a6*cn2
     b9 = a8*(35.0/384.0)*cn2
     b10 = sinI*(a22*a26*g4dg2*(5.0/12.0) - a27*gmp2)
     b11 = a21*(a5*(5.0/64.0) + a6 + a3*a26*(15.0/32.0)*sinI^2)
@@ -386,30 +477,18 @@ function _brouwer_long_mean_to_osc(blml::AbstractVector, μ::Real)
     sinGD  = sin(aopdp)
     cosGD  = cos(aopdp)
 
-    bisubc = ((1.0 - 5.0*theta2)^(-2))*((25.0*theta4*theta)*(gmp2*eccdp2))
-    local blghp, eccdpdl, dltI, sinDH, dlt1e
-    # bisubc carries the sign of cos⁵ i, and the long-period terms are as singular at 117° as at
-    # 63°, so the test is on its magnitude
-    if abs(bisubc) >= 0.001
-        @warn "BrouwerMeanLong: mean INC near critical (63°/117°) — possible inaccuracy."
-        # Only the long-period corrections are dropped. The base longitude Ω + ω + M stays, or the
-        # node and anomaly taken out of it below would leave ω shifted by -Ω.
-        dlt1e = 0.0; eccdpdl = 0.0; dltI = 0.0; sinDH = 0.0
-        blghp = _mod_2pi(raandp + aopdp + meanAnom)
-    else
-        blghp = raandp + aopdp + meanAnom + b3*cs3gd + b1*sn2gd + b2*cosGD
-        blghp = _mod_2pi(blghp)
-        dlt1e = b14*sinGD + b13*cs2gd - b15*sin3gd
-        eccdpdl = b4*sn2gd - b5*cosGD + b6*cs3gd -
-                  0.25*cn2*cn*gmp2*(2.0*(3.0*theta2 - 1.0)*(adr2*cn2 + adr + 1.0)*sinta +
-                    3.0*(1.0 - theta2)*((-adr2*cn2 - adr + 1.0)*snf2gd +
-                      (adr2*cn2 + adr + (1.0/3.0))*sn3fgd))
-        dltI = 0.5*theta*gmp2*sinI*(eccdp*cs3fgd + 3.0*(eccdp*csf2gd + cs2gta)) -
-               (a21/cn2)*(b8*sinGD + b7*cs2gd - b9*sin3gd)
-        sinDH = (1.0/cosI2)*(0.5*(b12*cs3gd + b11*cosGD + b10*sn2gd -
-                  (0.5*gmp2*theta*sinI*(6.0*(eccdp*sinta + _wrap_pi(tadp - meanAnom)) -
-                    (3.0*(sn2gta + eccdp*snf2gd) + eccdp*sn3fgd)))))
-    end
+    blghp = raandp + aopdp + meanAnom + b3*cs3gd + b1*sn2gd + b2*cosGD
+    blghp = _mod_2pi(blghp)
+    dlt1e = b14*sinGD + b13*cs2gd - b15*sin3gd
+    eccdpdl = b4*sn2gd - b5*cosGD + b6*cs3gd -
+              0.25*cn2*cn*gmp2*(2.0*(3.0*theta2 - 1.0)*(adr2*cn2 + adr + 1.0)*sinta +
+                3.0*(1.0 - theta2)*((-adr2*cn2 - adr + 1.0)*snf2gd +
+                  (adr2*cn2 + adr + (1.0/3.0))*sn3fgd))
+    dltI = 0.5*theta*gmp2*sinI*(eccdp*cs3fgd + 3.0*(eccdp*csf2gd + cs2gta)) -
+           (a21/cn2)*(b8*sinGD + b7*cs2gd - b9*sin3gd)
+    sinDH = (1.0/cosI2)*(0.5*(b12*cs3gd + b11*cosGD + b10*sn2gd -
+              (0.5*gmp2*theta*sinI*(6.0*(eccdp*sinta + _wrap_pi(tadp - meanAnom)) -
+                (3.0*(sn2gta + eccdp*snf2gd) + eccdp*sn3fgd)))))
 
     blgh = blghp + ((1.0/(cn + 1.0))*0.25*eccdp*gmp2*cn2*(3.0*(1.0 - theta2)*
              (sn3fgd*((1.0/3.0) + adr2*cn2 + adr) + snf2gd*(1.0 - (adr2*cn2 + adr))) +
@@ -621,14 +700,19 @@ mean = kep_to_brouwer_mean_long([7000.0, 0.01, pi/6, 0.0, 0.0, pi/3], 398600.441
 - Earth-only. Outside the domain below, or for a `μ` that is not Earth's, it warns and
   returns NaNs; a vector without six elements is an `ArgumentError`.
 - Domain: `0 ≤ e < 0.99` and mean periapsis radius `a(1-e) > 3000 km`. Warns when periapsis is
-  below 6378 km (inside-Earth) and near the critical inclination (≈ 63.4°/116.6°), where the
-  long-period theory is degraded.
+  below 6378 km (inside-Earth).
+- Warns when the inclination is within 58.80° to 65.78° or 114.22° to 121.2°. Brouwer's
+  long-period terms are singular at the critical inclination (63.4°/116.6°) and are replaced
+  there by the bounded form of the US Navy's PPT2 model and Orekit, so they are finite and smooth
+  but less accurate. Results differ from GMAT's between about 58° and 69°, and 111° and 122°.
+  The short-period elements of `kep_to_brouwer_mean_short` have no such limit.
 - Removes secular, long-period, and short-period zonal (J2–J5) variations. Inverse of
   `brouwer_mean_long_to_kep`.
 - Differentiable (ForwardDiff) with respect to `osc`.
 - On a near-singular, non-convergent input the osculating→mean iteration warns and returns its
   best estimate rather than throwing.
-- Brouwer (1959) / Lyddane (1963) theory; transcribed from GMAT `StateConversionUtil.cpp`.
+- Brouwer (1959) / Lyddane (1963) theory; transcribed from GMAT `StateConversionUtil.cpp`, with
+  the critical inclination after Phipps (1992).
 """
 kep_to_brouwer_mean_long(osc::AbstractVector, μ::Real) = _brouwer_or_nan(_kep_to_brouwer_mean_long, osc, μ)
 
@@ -640,10 +724,7 @@ function _kep_to_brouwer_mean_long(osc::AbstractVector, μ::Real)
     radper <= 3000.0 && throw(_BrouwerDomainError("BrouwerMeanLong: osculating RadPer must be > 3000 km (got $radper)."))
     radper < 6378.0 && @warn "BrouwerMeanLong: RadPer < 6378 km — possible inside-Earth singularity inaccuracy."
     _inclination_out_of_range(i) && throw(_BrouwerDomainError("BrouwerMeanLong: osculating INC must be in [0, 180°] (got $(rad2deg(i))°)."))
-    idg = rad2deg(i)
-    if (58.80 < idg < 65.78) || (114.22 < idg < 121.2)
-        @warn "BrouwerMeanLong: INC near critical (63°/117°) — possible inaccuracy."
-    end
+    _warn_near_critical(i)
     b, pseudostate = _brouwer_osc_to_mean(osc, μ, _brouwer_long_mean_to_osc; use_proposal=false)
     a1, e1, i1, Ω1, ω1, M1 = b
     if pseudostate != 0
@@ -705,15 +786,20 @@ osc = brouwer_mean_long_to_kep([7000.0, 0.01, pi/6, 0.0, 0.0, pi/3], 398600.4415
 - Earth-only. Outside the domain below, or for a `μ` that is not Earth's, it warns and
   returns NaNs; a vector without six elements is an `ArgumentError`.
 - Domain: `0 ≤ e < 0.99` and mean periapsis radius `a(1-e) > 3000 km`; warns below 6378 km.
+- Warns near the critical inclination, as `kep_to_brouwer_mean_long` does and for the same reason.
 - Applies the secular + long-period + short-period zonal (J2–J5) corrections. Inverse of
   `kep_to_brouwer_mean_long`.
 - Differentiable (ForwardDiff) with respect to `mean`.
-- Brouwer (1959) / Lyddane (1963) theory; transcribed from GMAT `StateConversionUtil.cpp`.
+- Brouwer (1959) / Lyddane (1963) theory; transcribed from GMAT `StateConversionUtil.cpp`, with
+  the critical inclination after Phipps (1992).
 """
 brouwer_mean_long_to_kep(mean::AbstractVector, μ::Real) = _brouwer_or_nan(_brouwer_mean_long_to_kep, mean, μ)
 
-_brouwer_mean_long_to_kep(mean::AbstractVector, μ::Real) =
-    (o = _brouwer_long_mean_to_osc(mean, μ); [o[1], o[2], o[3], o[4], o[5], _mean_to_true_anom(o[6], o[2])])
+function _brouwer_mean_long_to_kep(mean::AbstractVector, μ::Real)
+    o = _brouwer_long_mean_to_osc(mean, μ)
+    _warn_near_critical(mean[3])        # here, not in the core, which the inverse calls repeatedly
+    return [o[1], o[2], o[3], o[4], o[5], _mean_to_true_anom(o[6], o[2])]
+end
 
 # ============================================================================
 # State-type conversion constructors (pivot through KeplerianState)
